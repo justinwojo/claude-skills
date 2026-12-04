@@ -590,7 +590,7 @@ def main():
             c["rule_decision"], c["rule_reason"], c["reaches_llm"] = rule_verdict(p, c)
             c["remote"] = p.remote_exec(c["input"].get("command", "")) if c["tool"] == "Bash" else None
             gap = c["remote"] and p.remote_gap(c["input"].get("command"), c["remote"])
-        if gap:  # the developer's before any judge call, as in the hooks
+        if gap in p._REMOTE_UNSEEN_GAPS:  # the developer's before any judge call, as in the hooks
             c["rule_decision"], c["rule_reason"], c["reaches_llm"] = "ask", f"remote exec: {gap}", False
         elif c["remote"] and not c["reaches_llm"] and c["rule_decision"] == "allow":
             c["reaches_llm"] = True  # judged strictly even when a rule allows it

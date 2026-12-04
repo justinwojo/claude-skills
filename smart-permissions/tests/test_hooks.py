@@ -9414,7 +9414,7 @@ def test_prompt_reduction_1_8_5():
             (f"sed -e p '|' -i {H}", True), (f"sed -n '$p' {H}", False),
             # round 4: a redirect inside the program is program text; zsh-expanding words get no relief
             (f"sed -n '/ >out/p' {H}", False), (f"sed -n p ^x {H}", True), (f"sed -n p =x {H}", True),
-            (f"sed -n p {H} > /tmp/o.txt", False)]:
+            (f"sed -n p {H} > /tmp/o.txt", False), (f"sed -n p {H} > ~/o.txt", False)]:
         check(f'C9 1.8.5: {cmd[:50]!r}', p.bash_writes_to_config_path(cmd), want)
 
     # a local engine's socket names this machine; whether or not the assignment
@@ -9453,9 +9453,13 @@ def test_prompt_reduction_1_8_5():
                 got = 'local' if p.remote_exec(cmd) is None else 'remote'
                 check(f'docker socket 1.8.5 ({current or "default"}): {cmd[:60]}', got, want)
         # an inherited host:port is tcp to docker
-        os.environ['DOCKER_HOST'] = 'build-box:2375'
-        check('docker socket 1.8.5: an inherited host:port is remote',
-              p.remote_exec(f'DOCKER_HOST={sock} true; docker exec web ls') is not None, True)
+        with open(os.path.join(cfg_dir, 'config.json'), 'w') as f:
+            json.dump({}, f)
+        for inherited, want in [('build-box:2375', 'remote'), ('unix:///tmp/fwd.sock', 'remote'),
+                                ('', 'local'), (sock, 'local')]:
+            os.environ['DOCKER_HOST'] = inherited
+            got = 'local' if p.remote_exec(f'DOCKER_HOST={sock} true; docker exec web ls') is None else 'remote'
+            check(f'docker socket 1.8.5: inherited DOCKER_HOST={inherited!r}', got, want)
     finally:
         for k in ('DOCKER_CONFIG', 'DOCKER_HOST'):
             os.environ.pop(k, None)

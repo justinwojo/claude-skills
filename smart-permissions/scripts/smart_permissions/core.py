@@ -1670,7 +1670,7 @@ def _remote_execs(command, env_remote=None):
         return
     if env_remote is None:  # the endpoint docker or podman talks to, when no option names one
         env_remote = _names_docker_endpoint(command) \
-            or not os.environ.get("DOCKER_HOST", "unix://").startswith("unix://") \
+            or not re.fullmatch(r"(?:unix:///\S*/docker\.sock)?", os.environ.get("DOCKER_HOST", "")) \
             or os.environ.get("DOCKER_CONTEXT", "") not in _DOCKER_LOCAL_CONTEXTS \
             or bool(os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"))
         if not env_remote and re.search(r"\b(?:docker|podman)\b", command):
@@ -2901,7 +2901,7 @@ _SED_READ_ONLY_RE = re.compile(rf"\s*(?:{_SED_ONE}(?:[;\n]{_SED_ONE})*;?)?\s*")
 # characters or single-quoted text (nothing expands, globs or splits), then
 # output redirects only. _SED_TOKEN_RE reads them in order (a word in group 1).
 _SED_WORD = r"(?:~/)?(?:'[^']*'|[\w@%+:,./-])+"
-_SED_REDIRECT = r"\d?>>?\s*(?:&\d|[\w@%+:,./-]+)"
+_SED_REDIRECT = r"\d?>>?\s*(?:&\d|(?:~/)?[\w@%+:,./-]+)"
 _SED_PLAIN_RE = re.compile(rf"\s*sed(?:\s+(?!\d?>){_SED_WORD})+(?:\s+{_SED_REDIRECT})*\s*")
 _SED_TOKEN_RE = re.compile(rf"\s+(?:{_SED_REDIRECT}|({_SED_WORD}))")
 
