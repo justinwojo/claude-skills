@@ -9407,36 +9407,48 @@ def test_prompt_reduction_1_8_5():
             (f"tee -a {H} <<'EOF'\nx\nEOF", True),
             # round 2: only a bare sed as written gets the read-only relief
             (f"sed -e p report#2.txt -n {H}", True), (f"echo x | xargs sed -n 1p {H}", True),
-            (f'env sed -e p "$X" {H}', True), (f"LC_ALL=C sed -n 1p {H}", False)]:
+            (f'env sed -e p "$X" {H}', True), (f"LC_ALL=C sed -n 1p {H}", True),
+            # round 3: words read off exactly; anything that expands or splits gets no relief
+            (f"sed -e p '|' -n {H}", False), (f"sed -n '1,5p' {H} 2>/dev/null", False),
+            (f"sed -e p \"'$X'\" {H}", True), (f"sed -e p ${{HOME:+-i}} {H}", True),
+            (f"sed -e p '|' -i {H}", True), (f"sed -n '$p' {H}", False)]:
         check(f'C9 1.8.5: {cmd[:50]!r}', p.bash_writes_to_config_path(cmd), want)
 
-    # a local engine's socket is this machine, when the docker it runs sees it
+    # a local engine's socket names this machine; whether or not the assignment
+    # reaches docker, the environment and current context still decide the rest
     sock = 'unix:///var/run/docker.sock'
-    # local: no remote exec; remote: one (a socket value docker may not see is an endpoint
-    # assigned in the command, which counts as remote)
-    for cmd, want in [
-            ('DOCKER_HOST=unix:///Users/me/.docker/run/docker.sock docker exec web node -v', 'local'),
-            (f'DOCKER_HOST={sock} docker exec web ls', 'local'),
-            (f'S=/x; export DOCKER_CONFIG=$S/cfg DOCKER_HOST={sock}; docker exec web ls; docker ps', 'local'),
-            ('DOCKER_HOST=tcp://10.0.0.5:2375 docker exec web ls', 'remote'),
-            ('DOCKER_HOST=unix:///tmp/fwd.sock docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock} docker -H tcp://h:2375 exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock}; unset DOCKER_HOST; docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock} DOCKER_CONTEXT=prod docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock} true; docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock}; docker exec web ls', 'remote'),
-            (f'(export DOCKER_HOST={sock}); docker exec web ls', 'remote'),
-            (f'docker ps; export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock} docker ps; docker exec web ls', 'remote'),
-            # round 2: an export something may skip, and a path-qualified docker word
-            (f'[ -f x ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
-            (f'true; if x; then export DOCKER_HOST={sock}; fi; docker exec web ls', 'remote'),
-            (f'export DOCKER_HOST={sock}; docker ps || docker exec web ls', 'local'),
-            (f'( echo ")"; export DOCKER_HOST={sock}; ); docker exec web ls', 'remote'),
-            (f'x=1 &\nexport DOCKER_HOST={sock}\ndocker exec web ls', 'local'),
-            (f'DOCKER_HOST={sock} docker ps; /usr/bin/docker exec web ls', 'remote')]:
-        got = 'local' if p.remote_exec(cmd) is None else 'remote'
-        check(f'docker socket 1.8.5: {cmd[:60]}', got, want)
+    cfg_dir = tempfile.mkdtemp()
+    saved = {k: os.environ.pop(k, None) for k in ('DOCKER_CONFIG', 'DOCKER_HOST', 'DOCKER_CONTEXT',
+                                                  'CONTAINER_HOST', 'CONTAINER_CONNECTION')}
+    os.environ['DOCKER_CONFIG'] = cfg_dir
+    try:
+        for current, cases in [('', [
+                ('DOCKER_HOST=unix:///Users/me/.docker/run/docker.sock docker exec web node -v', 'local'),
+                (f'DOCKER_HOST={sock} docker exec web ls', 'local'),
+                (f'S=/x; export DOCKER_CONFIG=$S/cfg DOCKER_HOST={sock}; docker exec web ls; docker ps', 'local'),
+                ('DOCKER_HOST=tcp://10.0.0.5:2375 docker exec web ls', 'remote'),
+                ('DOCKER_HOST=unix:///tmp/fwd.sock docker exec web ls', 'remote'),
+                (f'DOCKER_HOST={sock} docker -H tcp://h:2375 exec web ls', 'remote'),
+                (f'DOCKER_HOST={sock}; unset DOCKER_HOST; docker exec web ls', 'remote'),
+                (f'DOCKER_HOST={sock} DOCKER_CONTEXT=prod docker exec web ls', 'remote'),
+                # skipped or out-of-scope assignments leave docker on the local context
+                (f'DOCKER_HOST={sock} true; docker exec web ls', 'local'),
+                (f'[ -f x ] && export DOCKER_HOST={sock}; docker exec web ls', 'local'),
+                (f'(export DOCKER_HOST={sock}); /usr/bin/docker exec web ls', 'local'),
+                # a DOCKER_CONFIG set apart from the socket may select another context
+                (f'export DOCKER_CONFIG=/x; [ -f y ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
+                (f'DOCKER_CONFIG=/x docker ps; DOCKER_HOST={sock} docker exec web ls', 'remote')]),
+                ('prod-aks', [
+                (f'DOCKER_HOST={sock} docker exec web ls', 'remote'),
+                (f'[ -f x ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote')])]:
+            with open(os.path.join(cfg_dir, 'config.json'), 'w') as f:
+                json.dump({'currentContext': current} if current else {}, f)
+            for cmd, want in cases:
+                got = 'local' if p.remote_exec(cmd) is None else 'remote'
+                check(f'docker socket 1.8.5 ({current or "default"}): {cmd[:60]}', got, want)
+    finally:
+        os.environ.pop('DOCKER_CONFIG', None)
+        os.environ.update({k: v for k, v in saved.items() if v is not None})
 
     # a wrapper script's file arguments are its payload too: shown to the judge
     base = os.path.realpath(tempfile.mkdtemp(prefix='sp-185-'))
@@ -9482,9 +9494,15 @@ def test_prompt_reduction_1_8_5():
                         ('kubectl exec w -- node -v </dev/null|head -3', False),
                         # round 2: a heredoc caution never hides a later unseen gap, and a
                         # file read inside the remote shell's own heredoc is unseen
-                        ("kubectl exec -i w -- bash <<'EOF'\nkubectl get po $P\nEOF\n"
+                        ("kubectl exec -i w -- bash <<'EOF'\nkubectl exec w -- printenv $P\nEOF\n"
                          "az vm run-command invoke -g g -n v --scripts @fix.sh", True),
-                        ("kubectl exec -i w -- bash <<'EOF'\npsql < /tmp/q.sql\nEOF", True)]:
+                        ("kubectl exec -i w -- bash <<'EOF'\npsql < /tmp/q.sql\nEOF", True),
+                        # round 3: docker inside the remote shell is remote; a source at the
+                        # start of a quoted program; only the null device itself is nothing
+                        ("kubectl exec -i w -- bash <<'EOF'\ndocker cp a.txt c:/x\nEOF", True),
+                        ("kubectl exec w -- sh -c '. /x/lib.sh; echo $P'", True),
+                        ('kubectl exec -i w -- sh < "/dev/null x"', True),
+                        ('kubectl exec w -- node -v < "/dev/null"', False)]:
         check(f'remote input 1.8.5: {cmd[:45]!r}',
               p.remote_gap(cmd, p.remote_exec(cmd)) in p._REMOTE_UNSEEN_GAPS, unseen)
 

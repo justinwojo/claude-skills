@@ -48,7 +48,7 @@ def script_context(command, cwd, deadline=None, shown_texts=None):
         if path in written or os.path.basename(path) in written_names:
             note += "; THE CALL WRITES THIS FILE FIRST: what runs is not what is shown"
         if text is None:
-            out.append(f"--- {one_line(path)} ({how}): {note} ---")
+            out.append(f"--- {one_line(path)} ({one_line(how)}): {note} ---")
             continue
         out.append(fenced(f"{path} ({how}; {note})", text, f"end of {os.path.basename(path)}", marker))
         others = []

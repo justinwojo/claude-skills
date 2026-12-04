@@ -321,10 +321,11 @@ decides it. A pipe into the command or a `$` (a value filled in when it
 runs) goes to the judge as a caution; a heredoc is in the text the judge
 reads. Output pipes, output redirects and `< /dev/null` feed the remote
 command nothing.
-`DOCKER_HOST=unix:///…/docker.sock` (a local engine's socket), set by an
-top-level `export` that nothing can skip, before any `docker` word, or as the prefix of the one `docker`
-command, with no `DOCKER_CONTEXT` in the command, is this machine, not a
-remote host. Anything else (a
+`DOCKER_HOST=unix:///…/docker.sock` (a local engine's socket), set once,
+with no `DOCKER_CONTEXT` in the command and any `DOCKER_CONFIG` set beside
+it, names this machine, not a remote host; docker is still remote when your
+environment or current `docker context` points it at one, since a skipped
+assignment leaves docker there. Anything else (a
 flag, an unsure verdict, no judge, an error) is an explicit ask that the
 PermissionRequest hook leaves to you.
 Remote execution is never held. Plain `ssh host cmd` is not in this class.
@@ -332,7 +333,7 @@ Remote execution is never held. Plain `ssh host cmd` is not in this class.
 **Local scripts.** Running a project script (`./deploy.sh`, `bash x.sh`, `sh
 x.sh`, also behind `env` or `timeout`, or inside `$(…)`) is a rules allow, so
 the hooks read the script before allowing it: a local shell script the call
-runs, sources or feeds to a shell (up to 12 of them, 64 KB each, only regular
+runs, sources or feeds to a shell (up to 12 of them, plus any run inside `$(…)`, 64 KB each, only regular
 files you own) is scanned for the remote-execution commands above and for deleting
 cloud, production or remote resources. A remote exec inside it gets the strict
 policy above, judged on the script's text and the files passed to it
@@ -755,9 +756,9 @@ Windows is supported with automatic loading of `config/defaults-windows.json` (P
 ## Changelog
 
 - **1.8.5 (2026-12-03) — fewer needless prompts.**
-  - Remote and production execution: a payload the judge is shown goes to the judge, not to you. A wrapper script's file arguments (`./run_probe.sh q5.py out`) are shown with it (after the scripts the call runs, so they never push one out of the scan); a pipe into the command, a heredoc, or a `$` filled in when it runs is a caution for the judge, which must still be confident; output pipes, output redirects and `< /dev/null` feed it nothing. Read-only inspection of production (`SELECT`s, listings, status, logs) is approved when it serves the task; changes still need your messages or the brief to call for them. A payload the judge can't see (a copy, `@file`, `file://`, `source`, a compose service, a `< file`, a script written first or not shown whole) still comes to you without a judge call, and such a gap anywhere in the call outranks a caution elsewhere in it. Before, every pipe, redirect or `$` came to you: about 80 of 94 prompts on one machine over two days.
-  - `DOCKER_HOST=unix:///…/docker.sock`, set once by an `export` before any `docker` word or as the prefix of the only `docker` command, with no `DOCKER_CONTEXT` in the command, is a local engine: `docker exec` there is not remote execution.
-  - Permission-config writes (C9): `sed` is no writer when every program is a plain print-or-edit one (numbers, `$` and `/regex/` addresses; `p`, `d`, `q`, `=`, `s///` and `y///` without a `w` or `e` flag; no `w`, `W`, `e`, `r` or block), with no `-i`, `--in-place` or `-f`, and no `$` or backtick outside single quotes but `$HOME`; its output redirected to another file is no config write either. `echo` and `printf` redirected to a file are no config write when only their text names a config path, and a config path in a `cat`/`tee` heredoc body is data, not the target. A redirect to a variable target counts as a config write when the command names a config path outside heredoc bodies (`T=<config path>; cat > $T <<EOF`, which 1.8.4 missed).
+  - Remote and production execution: a payload the judge is shown goes to the judge, not to you. A wrapper script's file arguments (`./run_probe.sh q5.py out`) are shown with it (after the scripts the call runs, so they never push one out of the scan); a pipe into the command or a `$` filled in when it runs is a caution for the judge (a heredoc is in the text it reads), which must still be confident; output pipes, output redirects and `< /dev/null` feed it nothing. Read-only inspection of production (`SELECT`s, listings, status, logs) is approved when it serves the task; changes still need your messages or the brief to call for them. A payload the judge can't see (a copy, `@file`, `file://`, `source`, a compose service, a `< file`, a script written first or not shown whole) still comes to you without a judge call, and such a gap anywhere in the call outranks a caution elsewhere in it. Before, every pipe, redirect or `$` came to you: about 80 of 94 prompts on one machine over two days.
+  - `DOCKER_HOST=unix:///…/docker.sock`, set once, with no `DOCKER_CONTEXT` in the command and any `DOCKER_CONFIG` set in the same assignments, names a local engine: `docker exec` there is not remote execution unless your environment or current `docker context` points docker at a remote host.
+  - Permission-config writes (C9): `sed` is no writer when every program is a plain print-or-edit one (numbers, `$` and `/regex/` addresses; `p`, `d`, `q`, `=`, `s///` and `y///` without a `w` or `e` flag; no `w`, `W`, `e`, `r` or block), with no `-i`, `--in-place` or `-f`, written as plain `sed` with words of plain characters or single-quoted text (no wrapper, `$`, double quotes, glob or backslash outside single quotes); its output redirected to another file is no config write either. `echo` and `printf` redirected to a file are no config write when only their text names a config path, and a config path in a `cat`/`tee` heredoc body is data, not the target. A redirect to a variable target counts as a config write when the command names a config path outside heredoc bodies (`T=<config path>; cat > $T <<EOF`, which 1.8.4 missed).
   - New `path_context` config key: a note the judge reads for calls in a folder, weighed as your standing instruction (for example, that force-with-lease pushes to main are how you ship from those checkouts). Context only.
   - A delete whose target holds a nested repository whose remote fetches from a folder it sits inside tells the judge so (a build's copy of its own checkout looks like this).
   - The judge reads each folder note with the folder it covers; mcp_context notes are unchanged (evidence).

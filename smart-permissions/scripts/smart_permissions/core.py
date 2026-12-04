@@ -1627,42 +1627,33 @@ def remote_exec(command):
     return next(_remote_execs(command), None)
 
 
-_ASSIGNS = r"(?:[A-Za-z_]\w*=[^\s;&|]*\s+)*"
-_DOCKER_WORD_RE = re.compile(r"(?<![\w.-])(?:docker|docker-compose|podman)(?![\w.-])")
 
 
 def _docker_host_local(command):
     """True when `command` sets DOCKER_HOST once, to a local engine's unix
     socket (`unix:///…/docker.sock`: Docker Desktop, colima, OrbStack,
-    /var/run), names it nowhere else (no unset, no second value) and names
-    no DOCKER_CONTEXT, which may outrank it; and the docker it runs sees that
-    value: set by a top-level `export` before any docker word, or as the
-    prefix of the one docker word in the command."""
-    hosts = re.findall(r"\bDOCKER_HOST=(['\"]?)([^\s'\";&|]*)\1", command)
+    /var/run), names it nowhere else (no unset, no second value), names no
+    DOCKER_CONTEXT, and sets DOCKER_CONFIG, if at all, once and in the same
+    run of assignments. Such a value names no endpoint: whether or not the
+    assignment reaches the docker command, docker talks to this machine's
+    engine or to the one it would use anyway, which _remote_execs still
+    checks (the environment and the current context)."""
+    hosts = re.findall(r"\bDOCKER_HOST=(['\"]?)([^\s'\";&|()]*)\1", command)
     if not (len(hosts) == 1 and re.fullmatch(r"unix:///[^\s]*/docker\.sock", hosts[0][1])
             and len(re.findall(r"\bDOCKER_HOST\b", command)) == 1 and "DOCKER_CONTEXT" not in command):
         return False
-    dockers = [m.start() for m in _DOCKER_WORD_RE.finditer(command)]
-    exported = re.search(r"(?:^|(?<!\\)[;\n])\s*export\s+" + _ASSIGNS + r"DOCKER_HOST=[^\s;&|]*", command)
-    if exported:  # before any docker word, at the top level, and run for sure: what
-        # follows inherits it, so only what leads to it and how it ends matter
-        head = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "", command[:exported.start()])  # quoted text opens no scope
-        tail = command[exported.end():].lstrip(" \t")
-        return all(d > exported.end() for d in dockers) \
-            and head.count("(") == head.count(")") and head.count("{") == head.count("}") \
-            and head.count("`") % 2 == 0 and not re.search(
-                r"(?<![\w-])(?:if|then|elif|else|case|while|until|for|do|function|select)(?![\w-])", head) \
-            and (not tail or tail.startswith((";", "\n", "&&")))
-    return len(dockers) == 1 and re.search(
-        r"\bDOCKER_HOST=[^\s;&|]*\s+" + _ASSIGNS + r"(?:env\s+" + _ASSIGNS + r")?$", command[:dockers[0]]) is not None
+    if "DOCKER_CONFIG" not in command:
+        return True
+    pair = r"[^\s;&|]*[ \t]+(?:[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*"  # one simple command's assignments
+    return len(re.findall(r"\bDOCKER_CONFIG\b", command)) == 1 and bool(re.search(
+        rf"\bDOCKER_CONFIG={pair}DOCKER_HOST=|\bDOCKER_HOST={pair}DOCKER_CONFIG=", command))
 
 
 def _names_docker_endpoint(command):
     """True when `command` itself points docker or podman somewhere other than
     the local engine: an endpoint variable assigned, or a remote `context use`.
-    DOCKER_HOST set to a local socket as _docker_host_local reads it is this
-    machine's engine (it outranks the current context, so a DOCKER_CONFIG
-    beside it changes nothing); one set any other way counts as remote."""
+    DOCKER_HOST set to a local socket as _docker_host_local reads it names
+    this machine's engine; one set any other way counts as remote."""
     if _docker_host_local(command):
         return bool(re.search(r"\bCONTAINER_(?:HOST|CONNECTION)=", command)) \
             or any(c not in _DOCKER_LOCAL_CONTEXTS for c in re.findall(r"\bcontext\s+use\s+(\S+)", command))
@@ -1681,8 +1672,7 @@ def _remote_execs(command, env_remote=None):
             or bool(re.match(r"(?:tcp|ssh|https?)://", os.environ.get("DOCKER_HOST", ""))) \
             or os.environ.get("DOCKER_CONTEXT", "") not in _DOCKER_LOCAL_CONTEXTS \
             or bool(os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"))
-        if not env_remote and re.search(r"\b(?:docker|podman)\b", command) \
-                and not _docker_host_local(command):
+        if not env_remote and re.search(r"\b(?:docker|podman)\b", command):
             env_remote = _docker_current_context() not in _DOCKER_LOCAL_CONTEXTS
     command = _constant_text(command) or command  # `K=kubectl; "$K" exec …`
     for words in _commands_words(command):
@@ -1831,7 +1821,7 @@ def hold_resolver_info(tool, tool_input, info):
 _REMOTE_INPUT_RE = re.compile(r"(?<!<)<(?![<&])|(?<!\|)\|(?!\|)")
 _REMOTE_BUILT_RE = re.compile(r"[`$]")
 _REMOTE_FILE_ARG_RE = re.compile(r"""(?:^|[\s=])['"]?(?:@|fileb?://)['"]?[^\s'";&|]|--[\w-]*uri\b"""
-                                 r"""|(?:^|[\s;&|(])(?:source|\.)\s""")
+                                 r"""|(?:^|[\s;&|('"])(?:source|\.)\s""")
 
 
 # Gaps the judge is never shown the payload behind: these come to the
@@ -1861,7 +1851,7 @@ def _reads_input_file(text):
     input redirect from anything but /dev/null: a file whose bytes the judge
     is not shown as what the command reads. Fails closed: a redirect whose
     target can't be read off counts."""
-    return any(m[1].strip("'\"") != "/dev/null" for m in _INPUT_REDIRECT_RE.finditer(text))
+    return any(m[1] not in ("/dev/null", "'/dev/null'", '"/dev/null"') for m in _INPUT_REDIRECT_RE.finditer(text))
 
 
 def remote_payload_gap(command, label, env_remote=None):
@@ -1884,7 +1874,7 @@ def remote_payload_gap(command, label, env_remote=None):
             # the call is remote already: docker in the body counts as remote,
             # whatever endpoint the outer command gave it
             if next(_remote_execs(body, True), None):
-                gap = _worse_gap(gap, remote_payload_gap(body, label))
+                gap = _worse_gap(gap, remote_payload_gap(body, label, True))
         if not rest:
             break
     else:
@@ -2012,27 +2002,24 @@ def script_hazard(command, cwd=None, deadline=None):
             if _runs_as_shell(how):
                 inner.setdefault(path, how)
     remote = gap = destroy = None
-    seen = []  # [bool]: whether script_context shows each of its files whole
+    seen = []  # [(path, bool)]: whether script_context shows each of its files whole
 
-    def whole(index):
-        if index >= judged:
-            return False
-        if not seen:  # script_context's own reads, its limits and order; only on a remote hit
+    def whole(path):
+        if not seen:  # script_context's own selection and reads; only on a remote hit
             budget = SCRIPT_CONTEXT_TOTAL_BYTES
-            for p, _ in files[:judged]:
+            for p, _ in script_files(command, cwd, deadline):
                 shown, shown_note = _read_script(p, min(SCRIPT_CONTEXT_MAX_BYTES, max(budget, 0)))
                 budget -= len(shown.encode("utf-8", "replace")) if shown else 0
-                seen.append(shown is not None and "TRUNCATED" not in shown_note)
-        return seen[index]
+                seen.append((p, shown is not None and "TRUNCATED" not in shown_note))
+        return dict(seen).get(path, False)
 
     # a script's arguments come last (script_files) and are judge evidence only: never scanned
     files = [(p, how) for p, how in script_files(command, cwd, deadline, SCRIPT_SCAN_MAX_FILES)
              if not how.startswith("passed to")]
-    judged = min(len(files), SCRIPT_CONTEXT_MAX_FILES)  # the ones script_context reads
     # a script run inside `$(…)` is scanned whatever else the command names
     files = files[:SCRIPT_SCAN_MAX_FILES] + [(path, how) for path, how in inner.items()
                                              if path not in {p for p, _ in files}]
-    for index, (path, how) in enumerate(files):
+    for path, how in files:
         if time.monotonic() > deadline:
             break
         if path in inner and (how == "run" or not _runs_as_shell(how)):
@@ -2056,7 +2043,7 @@ def script_hazard(command, cwd=None, deadline=None):
                 continue
             if rewritten:
                 why = "the call writes the script first"
-            elif not whole(index):
+            elif not whole(path):
                 why = "the judge is not shown all of the script"
             else:
                 why = _worse_gap(fed and (
@@ -2907,14 +2894,19 @@ _SED_ONE = (rf"\s*(?:{_SED_ADDR}(?:\s*,\s*(?:{_SED_ADDR}|[+~]\d+))?)?\s*!?\s*"
 _SED_READ_ONLY_RE = re.compile(rf"\s*(?:{_SED_ONE}(?:[;\n]{_SED_ONE})*;?)?\s*")
 
 
-def _sed_may_write(words, raw=""):
-    """True unless sed `words` (with `sed` first; `raw`, the command's text)
-    provably write no file: no in-place option, no script file, every
-    expression a print-or-edit program (_SED_READ_ONLY_RE), and no `$` or
-    backtick outside single quotes, other than $HOME (a program or option
-    only known at run time)."""
-    if re.search(r"[`$]", re.sub(r"\$\{?HOME\b\}?", "", re.sub(r"'[^']*'", "", raw))):
-        return True
+# A sed command whose words are exactly what the shell passes: each word plain
+# characters or single-quoted text (nothing expands, globs or splits), then
+# output redirects only. _SED_WORD_RE reads its words (the redirects excluded).
+_SED_WORD = r"(?:'[^']*'|[\w@%+=:,./~^!-])+"
+_SED_REDIRECT = r"\d?>>?\s*(?:&\d|[\w@%+=:,./~-]+)"
+_SED_PLAIN_RE = re.compile(rf"\s*sed(?:\s+(?!\d?>){_SED_WORD})+(?:\s+{_SED_REDIRECT})*\s*")
+_SED_WORD_RE = re.compile(rf"(?<!\S)(?!\d?>){_SED_WORD}")
+
+
+def _sed_may_write(words):
+    """True unless sed `words` (with `sed` first, as the shell passes them)
+    provably write no file: no in-place option, no script file, and every
+    expression a print-or-edit program (_SED_READ_ONLY_RE)."""
     args, exprs, j = words[1:], [], 0
     while j < len(args):
         a = args[j]
@@ -2984,11 +2976,12 @@ def _writes_config(cmd, relieve=True, in_script=False, whole_named=False):
             if re.search(r"\s", word) and bash_writes_to_config_path(word):
                 return True  # a `-c` string: shell code of its own
     if name == "sed" and named:
-        # only a bare `sed …` as written (no wrapper such as xargs or env, whose
-        # words are rebuilt or supplied later; no `#` the tokenizer may cut at)
-        if inner != cmd or os.path.basename(get_first_command_word(cmd) or "") != "sed" or "#" in cmd:
+        # only a plain `sed …` as written, its words read off exactly (_SED_PLAIN_RE)
+        if inner != cmd or not _SED_PLAIN_RE.fullmatch(cmd):
             return True
-        return _sed_may_write(_command_line(cmd)[0] or ["sed"], cmd)
+        rest = re.sub(rf"\s+{_SED_REDIRECT}", "", cmd.split(None, 1)[1])
+        words = [w.replace("'", "") for w in _SED_WORD_RE.findall(rest)]
+        return _sed_may_write(["sed"] + words)
     return named_line and name in _FILE_WRITER_COMMANDS
 
 
