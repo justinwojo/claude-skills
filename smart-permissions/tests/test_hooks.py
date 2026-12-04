@@ -9392,7 +9392,7 @@ def test_prompt_reduction_1_8_5():
             (f"sed -n '/enabled/p' {H}", False),
             (f"sed -n '1,/^}}/p;s/a/b/g' {H}", False),
             (f"sed -n 1p {H} > /private/tmp/x/preview.txt", False),
-            (f"sed -n 1p $HOME/.claude/settings.json", False),
+            (f"sed -n 1p $HOME/.claude/settings.json", True),
             (f"sed -i '' s/a/b/ {H}", True), (f"sed -ni s/a/b/p {H}", True),
             (f"sed -n 's/a/b/w {H}' /tmp/x", True), (f"sed -f x.sed {H}", True),
             (f"sed -n '1r /tmp/y' {H}", True), (f"sed -n '/x/{{p;q}}' {H}", True),
