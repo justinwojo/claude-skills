@@ -607,6 +607,8 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
             if len(passed) < limit and path not in (p for p, _ in passed):
                 passed.append((path, how))
             return
+        if how == "named in the command" and path in (p for p, _ in passed):
+            return  # a script's argument, already listed as one
         at = next((i for i, (p, _) in enumerate(found) if p == path), None)
         if at is None:
             if len(found) < limit:
@@ -1626,7 +1628,7 @@ def remote_exec(command):
 
 
 _ASSIGNS = r"(?:[A-Za-z_]\w*=[^\s;&|]*\s+)*"
-_DOCKER_WORD_RE = re.compile(r"(?<![\w./-])(?:docker|docker-compose|podman)(?![\w.-])")
+_DOCKER_WORD_RE = re.compile(r"(?<![\w.-])(?:docker|docker-compose|podman)(?![\w.-])")
 
 
 def _docker_host_local(command):
@@ -1641,10 +1643,16 @@ def _docker_host_local(command):
             and len(re.findall(r"\bDOCKER_HOST\b", command)) == 1 and "DOCKER_CONTEXT" not in command):
         return False
     dockers = [m.start() for m in _DOCKER_WORD_RE.finditer(command)]
-    exported = re.search(r"(?:^|[;&\n]\s*)export\s+" + _ASSIGNS + r"DOCKER_HOST=\S*", command)
-    if exported:  # before any docker word, outside any `( … )` or `{ … }` scope
-        head = command[:exported.start()]
-        return all(d > exported.end() for d in dockers) and not re.search(r"[(){}]", head)
+    exported = re.search(r"(?:^|(?<!\\)[;\n])\s*export\s+" + _ASSIGNS + r"DOCKER_HOST=[^\s;&|]*", command)
+    if exported:  # before any docker word, at the top level, and run for sure: what
+        # follows inherits it, so only what leads to it and how it ends matter
+        head = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "", command[:exported.start()])  # quoted text opens no scope
+        tail = command[exported.end():].lstrip(" \t")
+        return all(d > exported.end() for d in dockers) \
+            and head.count("(") == head.count(")") and head.count("{") == head.count("}") \
+            and head.count("`") % 2 == 0 and not re.search(
+                r"(?<![\w-])(?:if|then|elif|else|case|while|until|for|do|function|select)(?![\w-])", head) \
+            and (not tail or tail.startswith((";", "\n", "&&")))
     return len(dockers) == 1 and re.search(
         r"\bDOCKER_HOST=[^\s;&|]*\s+" + _ASSIGNS + r"(?:env\s+" + _ASSIGNS + r")?$", command[:dockers[0]]) is not None
 
@@ -1838,7 +1846,7 @@ _REMOTE_UNSEEN_GAPS = frozenset({"it copies files whose contents are not shown",
                                  "it reads a file it names (@file, file://, a URI or a sourced file)"})
 # An input redirect (`< file`, `0<file`, `<>file`; not a heredoc, a
 # here-string, `<&` or `<(`) and the word after it.
-_INPUT_REDIRECT_RE = re.compile(r"(?<!<)\d*<(?![<&(])>?\s*(\S*)")
+_INPUT_REDIRECT_RE = re.compile(r"(?<!<)\d*<(?![<&(])>?\s*([^\s|;&()<>]*)")
 
 
 def _worse_gap(gap, other):
@@ -1868,7 +1876,7 @@ def remote_payload_gap(command, label, env_remote=None):
         return "its service's command and settings come from a local compose file"
     # a heredoc's body is in the text the judge sees; quoting is not parsed (a
     # `bash -c '… < x'` hides a redirect in quotes), so a quoted `|` asks too
-    outside, rest = [], text
+    outside, rest, gap = [], text, None
     for _ in range(50):
         head, bodies, rest, _missing = _heredoc_split(rest)
         outside.append(head)
@@ -1876,21 +1884,19 @@ def remote_payload_gap(command, label, env_remote=None):
             # the call is remote already: docker in the body counts as remote,
             # whatever endpoint the outer command gave it
             if next(_remote_execs(body, True), None):
-                gap = remote_payload_gap(body, label)
-                if gap:
-                    return gap
+                gap = _worse_gap(gap, remote_payload_gap(body, label))
         if not rest:
             break
     else:
         return "it could not be read"
+    # a file read on input anywhere, a heredoc body the remote shell runs included, is unseen
+    if _reads_input_file(text):
+        return _REMOTE_INPUT_FILE_GAP
     if _REMOTE_FILE_ARG_RE.search(text):
         return "it reads a file it names (@file, file://, a URI or a sourced file)"
-    if _REMOTE_INPUT_RE.search("\n".join(outside)):
-        # a file on its input is unseen; a pipe or /dev/null is a caution
-        return _REMOTE_INPUT_FILE_GAP if _reads_input_file(text) else "its input comes from another command"
-    if _REMOTE_BUILT_RE.search(text):
-        return "part of it is built when it runs"
-    return None
+    caution = "its input comes from another command" if _REMOTE_INPUT_RE.search("\n".join(outside)) \
+        else "part of it is built when it runs" if _REMOTE_BUILT_RE.search(text) else None
+    return _worse_gap(gap, caution)
 
 
 def remote_gap(command, label, env_remote=None):
@@ -2019,16 +2025,18 @@ def script_hazard(command, cwd=None, deadline=None):
                 seen.append(shown is not None and "TRUNCATED" not in shown_note)
         return seen[index]
 
-    files = script_files(command, cwd, deadline, SCRIPT_SCAN_MAX_FILES)
+    # a script's arguments come last (script_files) and are judge evidence only: never scanned
+    files = [(p, how) for p, how in script_files(command, cwd, deadline, SCRIPT_SCAN_MAX_FILES)
+             if not how.startswith("passed to")]
     judged = min(len(files), SCRIPT_CONTEXT_MAX_FILES)  # the ones script_context reads
-    files += [(path, how) for path, how in inner.items() if path not in {p for p, _ in files}]
-    for index, (path, how) in enumerate(files[:SCRIPT_SCAN_MAX_FILES]):
+    # a script run inside `$(…)` is scanned whatever else the command names
+    files = files[:SCRIPT_SCAN_MAX_FILES] + [(path, how) for path, how in inner.items()
+                                             if path not in {p for p, _ in files}]
+    for index, (path, how) in enumerate(files):
         if time.monotonic() > deadline:
             break
         if path in inner and (how == "run" or not _runs_as_shell(how)):
             how = inner[path]
-        if how.startswith("passed to"):
-            continue  # a script's argument: judge evidence, never run here
         name = os.path.basename(path)
         rewritten = path in written or name in written_names
         text, note = _read_script(path, SCRIPT_SCAN_MAX_BYTES)
@@ -2976,7 +2984,11 @@ def _writes_config(cmd, relieve=True, in_script=False, whole_named=False):
             if re.search(r"\s", word) and bash_writes_to_config_path(word):
                 return True  # a `-c` string: shell code of its own
     if name == "sed" and named:
-        return _sed_may_write(_command_line(inner)[0] or ["sed"], inner)
+        # only a bare `sed …` as written (no wrapper such as xargs or env, whose
+        # words are rebuilt or supplied later; no `#` the tokenizer may cut at)
+        if inner != cmd or os.path.basename(get_first_command_word(cmd) or "") != "sed" or "#" in cmd:
+            return True
+        return _sed_may_write(_command_line(cmd)[0] or ["sed"], cmd)
     return named_line and name in _FILE_WRITER_COMMANDS
 
 

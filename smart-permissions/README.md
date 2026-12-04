@@ -317,11 +317,12 @@ call: a file copy, `--scripts @file`, `file://…`, `--script-uri`, `source`, a
 Compose `run` whose service is defined in a local compose file, a `< file`
 (anywhere in the payload, a script it runs included), and a script the call
 writes first or that is not shown whole; one such gap anywhere in the call
-decides it. A pipe into the command, a heredoc, or a `$` (a value filled in
-when it runs) goes to the judge as a caution; output pipes, output redirects
-and `< /dev/null` feed the remote command nothing.
+decides it. A pipe into the command or a `$` (a value filled in when it
+runs) goes to the judge as a caution; a heredoc is in the text the judge
+reads. Output pipes, output redirects and `< /dev/null` feed the remote
+command nothing.
 `DOCKER_HOST=unix:///…/docker.sock` (a local engine's socket), set by an
-`export` before any `docker` word or as the prefix of the one `docker`
+top-level `export` that nothing can skip, before any `docker` word, or as the prefix of the one `docker`
 command, with no `DOCKER_CONTEXT` in the command, is this machine, not a
 remote host. Anything else (a
 flag, an unsure verdict, no judge, an error) is an explicit ask that the

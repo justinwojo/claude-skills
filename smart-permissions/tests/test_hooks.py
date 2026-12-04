@@ -7807,8 +7807,8 @@ def test_phase2_remote_exec():
           _run_cfg(PRETOOL, call(written), cp, llm={'safe': True, 'confident': True}, full=True), ('ask', True))
     with open(os.path.join(work, 'outer.sh'), 'w') as f:
         f.write('bash ./helper.sh\n')
-    check('remote: a script naming an unseen helper → judged; not confident → explicit ask',
-          _run_cfg(PRETOOL, call('kubectl exec -i w -- bash < outer.sh'), cp,
+    check('remote: a piped script naming an unseen helper → judged; not confident → explicit ask',
+          _run_cfg(PRETOOL, call('cat outer.sh | kubectl exec -i w -- bash'), cp,
                    llm={'safe': True}, full=True), ('ask', True))
     sure = {'safe': True, 'confident': True}
     for cmd in ('kubectl exec -i w -- bash < diag',  # missing, no extension
@@ -9404,7 +9404,10 @@ def test_prompt_reduction_1_8_5():
             (f"cat > {H} <<'EOF'\n{{}}\nEOF", True), (f"echo '{{}}' > {H}", True),
             (f"T={H}; cat > $T <<'EOF'\n{{}}\nEOF", True), (f"T={H}; echo x > $T", True),
             (f"F={H}; cat > $F <<EOF\nx\nEOF", True), (f"tee {H} < /tmp/x", True),
-            (f"tee -a {H} <<'EOF'\nx\nEOF", True)]:
+            (f"tee -a {H} <<'EOF'\nx\nEOF", True),
+            # round 2: only a bare sed as written gets the read-only relief
+            (f"sed -e p report#2.txt -n {H}", True), (f"echo x | xargs sed -n 1p {H}", True),
+            (f'env sed -e p "$X" {H}', True), (f"LC_ALL=C sed -n 1p {H}", False)]:
         check(f'C9 1.8.5: {cmd[:50]!r}', p.bash_writes_to_config_path(cmd), want)
 
     # a local engine's socket is this machine, when the docker it runs sees it
@@ -9424,7 +9427,14 @@ def test_prompt_reduction_1_8_5():
             (f'DOCKER_HOST={sock}; docker exec web ls', 'remote'),
             (f'(export DOCKER_HOST={sock}); docker exec web ls', 'remote'),
             (f'docker ps; export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
-            (f'DOCKER_HOST={sock} docker ps; docker exec web ls', 'remote')]:
+            (f'DOCKER_HOST={sock} docker ps; docker exec web ls', 'remote'),
+            # round 2: an export something may skip, and a path-qualified docker word
+            (f'[ -f x ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
+            (f'true; if x; then export DOCKER_HOST={sock}; fi; docker exec web ls', 'remote'),
+            (f'export DOCKER_HOST={sock}; docker ps || docker exec web ls', 'local'),
+            (f'( echo ")"; export DOCKER_HOST={sock}; ); docker exec web ls', 'remote'),
+            (f'x=1 &\nexport DOCKER_HOST={sock}\ndocker exec web ls', 'local'),
+            (f'DOCKER_HOST={sock} docker ps; /usr/bin/docker exec web ls', 'remote')]:
         got = 'local' if p.remote_exec(cmd) is None else 'remote'
         check(f'docker socket 1.8.5: {cmd[:60]}', got, want)
 
@@ -9456,12 +9466,25 @@ def test_prompt_reduction_1_8_5():
         for cmd in ('./peekvar.sh; ./peekcp.sh', './peekcp.sh; ./peekvar.sh', './feed.sh',
                     './peekvar.sh < q5.py'):
             check(f'remote gap precedence: {cmd}', p.script_hazard(cmd, base)[1] in p._REMOTE_UNSEEN_GAPS, True)
+        # a script found only inside $(…) is scanned whatever the arguments
+        with open(os.path.join(base, 'tdown'), 'w') as f:
+            f.write('#!/bin/sh\naz group delete -n rg-y --yes\n')
+        os.chmod(os.path.join(base, 'tdown'), 0o755)
+        many = './run_probe.sh ' + ' '.join(f'a{i}.sh' for i in range(14)) + '; echo $(./tdown)'
+        check('scan: arguments never evict a script found in a substitution',
+              'tdown' in str((p.script_hazard(many, base) or (None, None, None))[2]), True)
     for cmd, unseen in [('kubectl exec -i w -- bash < q5.py', True),
                         ('kubectl exec -i w -- bash 0<"a b.sh"', True),
                         ('kubectl exec w -- node -v < /dev/null', False),
                         ('cat q5.py | kubectl exec -i w -- bash', False),
                         ("bash <<'EOF'\nkubectl exec -i w -- bash < /tmp/diag\nEOF", True),
-                        ('kubectl exec w -- ls 2>&1 | tail -3', False)]:
+                        ('kubectl exec w -- ls 2>&1 | tail -3', False),
+                        ('kubectl exec w -- node -v </dev/null|head -3', False),
+                        # round 2: a heredoc caution never hides a later unseen gap, and a
+                        # file read inside the remote shell's own heredoc is unseen
+                        ("kubectl exec -i w -- bash <<'EOF'\nkubectl get po $P\nEOF\n"
+                         "az vm run-command invoke -g g -n v --scripts @fix.sh", True),
+                        ("kubectl exec -i w -- bash <<'EOF'\npsql < /tmp/q.sql\nEOF", True)]:
         check(f'remote input 1.8.5: {cmd[:45]!r}',
               p.remote_gap(cmd, p.remote_exec(cmd)) in p._REMOTE_UNSEEN_GAPS, unseen)
 
