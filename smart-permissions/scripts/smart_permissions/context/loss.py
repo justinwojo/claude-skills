@@ -321,8 +321,8 @@ def _delete_loss(path, label, deadline):
             out.append(_repo_loss(repo, deadline, bare))
             parent = _enclosing_clone_of(repo, deadline)
             if parent:
-                out.append(f"  Its remote {one_line(parent[0])} is the checkout {one_line(parent[1])}, "
-                           "which this repository sits inside: it is a local clone of that checkout.")
+                out.append(f"  Its remote {one_line(parent[0])} fetches from {one_line(parent[1])}, "
+                           "a folder this repository sits inside.")
         return "\n".join(out)
     top = (_git_probe(path if folder else os.path.dirname(path), ["rev-parse", "--show-toplevel"],
                       deadline) or "").strip()

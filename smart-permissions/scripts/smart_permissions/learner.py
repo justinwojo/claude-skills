@@ -57,7 +57,7 @@ from .judge import (
 )
 from .core import (
     evaluate_bash, evaluate_file_path, evaluate_web_fetch, bash_parse_uncertain,
-    remote_gap_unseen, human_required_reason, remote_exec, remote_gap, script_hazard, session_dirs,
+    _REMOTE_UNSEEN_GAPS, _worse_gap, human_required_reason, remote_exec, remote_gap, script_hazard, session_dirs,
 )
 from .context import build_llm_context
 
@@ -260,10 +260,10 @@ def _main(state):
     # …or in a local shell script the call runs
     in_script, script_gap, _destroy = (_quietly(script_hazard, tool_input.get("command", ""))
                                        if tool == "Bash" else None) or (None, None, None)
-    if script_gap and not gap:
+    if _worse_gap(gap, script_gap) is not gap:
         remote, gap = in_script, script_gap
     remote = remote or in_script
-    if gap and _quietly(remote_gap_unseen, gap, tool_input.get("command"), state.cwd) is not False:
+    if gap in _REMOTE_UNSEEN_GAPS:
         # a payload the judge is never shown: the developer's, no judge call
         shown = f"Remote or production execution ({remote}): {gap}"
         log_decision("permission_request", tool, tool_input, "ask", "rule",

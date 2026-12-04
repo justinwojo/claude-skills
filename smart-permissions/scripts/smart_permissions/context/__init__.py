@@ -58,7 +58,8 @@ def build_llm_context(input_data, state):
     notes = _quietly(path_context_notes, cwd, tool_input, command)
     if notes:
         parts.append("The developer's notes on the folders this call works in (path_context in "
-                     "their config; standing instructions from the developer):\n"
+                     "their config; standing instructions from the developer, each for the folder "
+                     "it names and what is inside it):\n"
                      + "\n".join(f"- {n}" for n in notes))
     context_deadline = time.monotonic() + GIT_CONTEXT_BUDGET_S  # scripts and git share it
     if isinstance(command, str):

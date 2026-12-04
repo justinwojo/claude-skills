@@ -282,10 +282,10 @@ session, deleting the build folder while fixing a build) is normal work. The \
 blocked harms stay blocked even when they seem related to the task, unless the \
 task clearly covers that specific target.
 
-The developer's notes from their config (on a tool, or on the folders a call \
-works in) are standing instructions from the developer: weigh them as you \
-would the developer's own messages. A note that a practice is their normal \
-workflow there (force-with-lease pushes to main from those checkouts, \
+The developer's notes on the folders a call works in (path_context, each \
+naming its folder) are standing instructions from the developer for that \
+folder: weigh them as you would the developer's own messages. A note that a \
+practice is their normal workflow there (force-with-lease pushes to main from those checkouts, \
 deleting a folder the note says the build regenerates) covers that practice, \
 blocked harms included, within exactly what the note says.
 

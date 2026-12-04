@@ -592,7 +592,7 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
         segments = [spelled]
     base = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
     scoped = None
-    found = []
+    found, passed = [], []  # passed: files given to a script, after every other kind
 
     deadline = deadline or time.monotonic() + GIT_CONTEXT_BUDGET_S
 
@@ -602,6 +602,10 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
         path = _evidence_path(word, where) if word else None
         # never a credential file: its text would go to the judge's provider
         if not path or _private_file(path) or check and not _looks_like_script(path):
+            return
+        if how.startswith("passed to"):
+            if len(passed) < limit and path not in (p for p, _ in passed):
+                passed.append((path, how))
             return
         at = next((i for i, (p, _) in enumerate(found) if p == path), None)
         if at is None:
@@ -656,6 +660,7 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
         path = _evidence_path(m.group(0), base)
         if path and os.path.isfile(path):
             add(m.group(0), "named in the command", base)
+    found += [(p, how) for p, how in passed if p not in {q for q, _ in found}]
     return found[:limit]
 
 
@@ -1620,21 +1625,36 @@ def remote_exec(command):
     return next(_remote_execs(command), None)
 
 
+_ASSIGNS = r"(?:[A-Za-z_]\w*=[^\s;&|]*\s+)*"
+_DOCKER_WORD_RE = re.compile(r"(?<![\w./-])(?:docker|docker-compose|podman)(?![\w.-])")
+
+
 def _docker_host_local(command):
     """True when `command` sets DOCKER_HOST once, to a local engine's unix
     socket (`unix:///…/docker.sock`: Docker Desktop, colima, OrbStack,
-    /var/run), and names it nowhere else (no unset, no second value)."""
+    /var/run), names it nowhere else (no unset, no second value) and names
+    no DOCKER_CONTEXT, which may outrank it; and the docker it runs sees that
+    value: set by a top-level `export` before any docker word, or as the
+    prefix of the one docker word in the command."""
     hosts = re.findall(r"\bDOCKER_HOST=(['\"]?)([^\s'\";&|]*)\1", command)
-    return len(hosts) == 1 and re.fullmatch(r"unix:///[^\s]*/docker\.sock", hosts[0][1]) is not None \
-        and len(re.findall(r"\bDOCKER_HOST\b", command)) == 1
+    if not (len(hosts) == 1 and re.fullmatch(r"unix:///[^\s]*/docker\.sock", hosts[0][1])
+            and len(re.findall(r"\bDOCKER_HOST\b", command)) == 1 and "DOCKER_CONTEXT" not in command):
+        return False
+    dockers = [m.start() for m in _DOCKER_WORD_RE.finditer(command)]
+    exported = re.search(r"(?:^|[;&\n]\s*)export\s+" + _ASSIGNS + r"DOCKER_HOST=\S*", command)
+    if exported:  # before any docker word, outside any `( … )` or `{ … }` scope
+        head = command[:exported.start()]
+        return all(d > exported.end() for d in dockers) and not re.search(r"[(){}]", head)
+    return len(dockers) == 1 and re.search(
+        r"\bDOCKER_HOST=[^\s;&|]*\s+" + _ASSIGNS + r"(?:env\s+" + _ASSIGNS + r")?$", command[:dockers[0]]) is not None
 
 
 def _names_docker_endpoint(command):
     """True when `command` itself points docker or podman somewhere other than
     the local engine: an endpoint variable assigned, or a remote `context use`.
-    DOCKER_HOST set to a unix socket is this machine's engine (it outranks the
-    context, so a DOCKER_CONFIG or DOCKER_CONTEXT beside it changes nothing);
-    one set any other way, or more than once, counts as remote."""
+    DOCKER_HOST set to a local socket as _docker_host_local reads it is this
+    machine's engine (it outranks the current context, so a DOCKER_CONFIG
+    beside it changes nothing); one set any other way counts as remote."""
     if _docker_host_local(command):
         return bool(re.search(r"\bCONTAINER_(?:HOST|CONNECTION)=", command)) \
             or any(c not in _DOCKER_LOCAL_CONTEXTS for c in re.findall(r"\bcontext\s+use\s+(\S+)", command))
@@ -1809,47 +1829,31 @@ _REMOTE_FILE_ARG_RE = re.compile(r"""(?:^|[\s=])['"]?(?:@|fileb?://)['"]?[^\s'";
 # Gaps the judge is never shown the payload behind: these come to the
 # developer without a judge call. Every other gap goes to the judge as a
 # caution, with the local files the call runs or reads shown to it.
-_REMOTE_UNSEEN_GAPS = frozenset({"it copies files whose contents are not shown",
+_REMOTE_INPUT_FILE_GAP = "its input is read from a local file"
+_REMOTE_UNSEEN_GAPS = frozenset({"it copies files whose contents are not shown", _REMOTE_INPUT_FILE_GAP,
                                  "its service's command and settings come from a local compose file",
                                  "it could not be read", "its payload could not be read", "no command",
                                  "the call writes the script first",
                                  "the judge is not shown all of the script",
                                  "it reads a file it names (@file, file://, a URI or a sourced file)"})
-_REMOTE_INPUT_GAP = "its input comes from a file or another command"
-# `< file` and `0< file` (not a heredoc, a here-string, `<&` or `<(`)
-_REMOTE_REDIRECT_IN_RE = re.compile(r"(?<![<\d])0?<(?![<&(])\s*(['\"]?)([^\s'\";&|()<>]+)\1")
+# An input redirect (`< file`, `0<file`, `<>file`; not a heredoc, a
+# here-string, `<&` or `<(`) and the word after it.
+_INPUT_REDIRECT_RE = re.compile(r"(?<!<)\d*<(?![<&(])>?\s*(\S*)")
 
 
-def remote_gap_unseen(gap, command, cwd=None, deadline=None):
-    """Whether remote-exec `gap` (remote_gap, script_hazard) leaves the
-    payload unseen by the judge, so the call is the developer's without a
-    judge call: an _REMOTE_UNSEEN_GAPS gap, or an input gap whose `< file`
-    is not a file script_context shows whole (missing, over its limits, a
-    name built at run time, or written by the call itself). /dev/null feeds
-    nothing. Any other gap goes to the judge as a caution."""
-    if gap in _REMOTE_UNSEEN_GAPS:
-        return True
-    if gap != _REMOTE_INPUT_GAP or not isinstance(command, str):
-        return False
-    targets = [m[2] for m in _REMOTE_REDIRECT_IN_RE.finditer(_outside_heredocs(command))
-               if m[2] != "/dev/null"]
-    if not targets:
-        return False
-    cwd = cwd if cwd is not None else current_state().cwd
-    files = script_files(command, cwd, deadline, SCRIPT_CONTEXT_MAX_FILES)[:SCRIPT_CONTEXT_MAX_FILES]
-    fed = {os.path.basename(p): p for p, how in files if how.startswith("fed on stdin")}
-    written, written_names = _written_files(command, cwd)
-    budget = SCRIPT_CONTEXT_TOTAL_BYTES
-    for target in targets:
-        name = os.path.basename(target)
-        path = fed.get(name)
-        if path is None or path in written or name in written_names:
-            return True
-        shown, note = _read_script(path, min(SCRIPT_CONTEXT_MAX_BYTES, max(budget, 0)))
-        if shown is None or "TRUNCATED" in note:
-            return True
-        budget -= len(shown.encode("utf-8", "replace"))
-    return False
+def _worse_gap(gap, other):
+    """The gap of the two that decides the call: one the judge is never shown
+    (_REMOTE_UNSEEN_GAPS) over a caution, a caution over none."""
+    return other if other and (not gap or other in _REMOTE_UNSEEN_GAPS and gap not in _REMOTE_UNSEEN_GAPS) \
+        else gap
+
+
+def _reads_input_file(text):
+    """True when `text` (all of it, heredoc bodies and quotes included) has an
+    input redirect from anything but /dev/null: a file whose bytes the judge
+    is not shown as what the command reads. Fails closed: a redirect whose
+    target can't be read off counts."""
+    return any(m[1].strip("'\"") != "/dev/null" for m in _INPUT_REDIRECT_RE.finditer(text))
 
 
 def remote_payload_gap(command, label, env_remote=None):
@@ -1882,7 +1886,8 @@ def remote_payload_gap(command, label, env_remote=None):
     if _REMOTE_FILE_ARG_RE.search(text):
         return "it reads a file it names (@file, file://, a URI or a sourced file)"
     if _REMOTE_INPUT_RE.search("\n".join(outside)):
-        return _REMOTE_INPUT_GAP
+        # a file on its input is unseen; a pipe or /dev/null is a caution
+        return _REMOTE_INPUT_FILE_GAP if _reads_input_file(text) else "its input comes from another command"
     if _REMOTE_BUILT_RE.search(text):
         return "part of it is built when it runs"
     return None
@@ -2022,6 +2027,8 @@ def script_hazard(command, cwd=None, deadline=None):
             break
         if path in inner and (how == "run" or not _runs_as_shell(how)):
             how = inner[path]
+        if how.startswith("passed to"):
+            continue  # a script's argument: judge evidence, never run here
         name = os.path.basename(path)
         rewritten = path in written or name in written_names
         text, note = _read_script(path, SCRIPT_SCAN_MAX_BYTES)
@@ -2036,19 +2043,22 @@ def script_hazard(command, cwd=None, deadline=None):
         for t in texts:
             hit, gone = _script_hits(t, env_remote)
             destroy = destroy or gone and f"{gone} in {name}"
-            if not hit or gap:
+            if not hit or gap in _REMOTE_UNSEEN_GAPS:  # a caution yields to an unseen gap
                 remote = remote or hit and f"{hit} in {name}"
                 continue
             if rewritten:
                 why = "the call writes the script first"
             elif not whole(index):
                 why = "the judge is not shown all of the script"
-            elif fed:
-                why = "the call has a redirect, a pipe or a heredoc: input the script may pass on"
             else:
-                why = remote_gap(t, hit, env_remote)
-            remote = f"{hit} in {name}" if why else remote or f"{hit} in {name}"
-            gap = why
+                why = _worse_gap(fed and (
+                    _REMOTE_INPUT_FILE_GAP if _reads_input_file(outside)
+                    else "the call has a pipe or a heredoc: input the script may pass on"),
+                    remote_gap(t, hit, env_remote))
+            if _worse_gap(gap, why) is not gap:
+                remote, gap = f"{hit} in {name}", why
+            else:
+                remote = remote or f"{hit} in {name}"
     return (remote, gap, destroy) if remote or destroy else None
 
 
@@ -2150,14 +2160,14 @@ def _main(state):
         # …or in a local shell script it runs, which the rules would allow
         in_script, script_gap, destroy = _quietly(script_hazard, tool_input.get("command", "")) \
             or (None, None, None)
-        if script_gap and not gap:
+        if _worse_gap(gap, script_gap) is not gap:
             remote, gap = in_script, script_gap
         remote = remote or in_script
         if destroy and decision in ("allow", "ask"):
             said = f"Runs a local script that deletes cloud, production or remote resources ({destroy})"
             reason = f"{reason}; {said}" if decision == "ask" else f"{said}: judged"
             decision = "ask"
-        if gap and _quietly(remote_gap_unseen, gap, tool_input.get("command"), state.cwd) is not False:
+        if gap in _REMOTE_UNSEEN_GAPS:
             # the developer's whatever the judge says: it never sees the payload
             shown = f"Remote or production execution ({remote}): {gap} — confirm it yourself"
             _ask_developer(state, tool, tool_input, shown, shown, start, "rule", None,
@@ -2446,7 +2456,7 @@ def _has_output_redirect(cmd):
 # Commands that only read their file arguments (none has a write flag such as
 # `sort -o`, `sed -i` or awk's `print > f`): with one of these, a config path
 # among the arguments is read, and only a redirect TO a config path writes it.
-_CONFIG_READERS = frozenset({"cat", "echo", "printf", "wc", "jq", "grep", "egrep", "fgrep", "rg",
+_CONFIG_READERS = frozenset({"cat", "echo", "printf", "sed", "wc", "jq", "grep", "egrep", "fgrep", "rg",
                              "head", "tail", "cut", "diff", "cmp", "stat", "ls",
                              "file", "shasum", "md5", "md5sum", "sha256sum"})
 
@@ -2879,10 +2889,24 @@ def _heredoc_views(command):
 _TEXT_COPIERS = frozenset({"cat", "echo", "printf", "tee"})
 
 
-def _sed_may_write(words):
-    """True unless sed `words` (with `sed` first) provably write no file: no
-    in-place option, no script file, and no `w`/`W`/`e` anywhere in its
-    expressions (the commands that write a file or run one)."""
+# A sed program that only prints or edits its output: commands from a fixed
+# set (no w, W, e, r or a block), `s` and `y` with `/` delimiters and no
+# w/e flag, addresses by number, `$` or /regex/, separated by `;` or lines.
+_SED_RE = r"(?:\\.|[^/\\\n])*"
+_SED_ADDR = rf"(?:\d+(?:~\d+)?|\$|/{_SED_RE}/[IM]*)"
+_SED_ONE = (rf"\s*(?:{_SED_ADDR}(?:\s*,\s*(?:{_SED_ADDR}|[+~]\d+))?)?\s*!?\s*"
+            rf"(?:[pdqQ=lnNgGhHxzDP]|s/{_SED_RE}/{_SED_RE}/[gpiImM\d]*|y/{_SED_RE}/{_SED_RE}/)\s*")
+_SED_READ_ONLY_RE = re.compile(rf"\s*(?:{_SED_ONE}(?:[;\n]{_SED_ONE})*;?)?\s*")
+
+
+def _sed_may_write(words, raw=""):
+    """True unless sed `words` (with `sed` first; `raw`, the command's text)
+    provably write no file: no in-place option, no script file, every
+    expression a print-or-edit program (_SED_READ_ONLY_RE), and no `$` or
+    backtick outside single quotes, other than $HOME (a program or option
+    only known at run time)."""
+    if re.search(r"[`$]", re.sub(r"\$\{?HOME\b\}?", "", re.sub(r"'[^']*'", "", raw))):
+        return True
     args, exprs, j = words[1:], [], 0
     while j < len(args):
         a = args[j]
@@ -2909,7 +2933,7 @@ def _sed_may_write(words):
         elif not exprs:
             exprs.append(a)  # the script, when no -e gave one
         j += 1
-    return not exprs or any(re.search(r"[wWe]", e) for e in exprs)
+    return not exprs or not all(_SED_READ_ONLY_RE.fullmatch(e) for e in exprs)
 
 
 def _writes_config(cmd, relieve=True, in_script=False, whole_named=False):
@@ -2952,8 +2976,8 @@ def _writes_config(cmd, relieve=True, in_script=False, whole_named=False):
             if re.search(r"\s", word) and bash_writes_to_config_path(word):
                 return True  # a `-c` string: shell code of its own
     if name == "sed" and named:
-        return _sed_may_write(_command_line(inner)[0] or ["sed"])
-    return named and name in _FILE_WRITER_COMMANDS
+        return _sed_may_write(_command_line(inner)[0] or ["sed"], inner)
+    return named_line and name in _FILE_WRITER_COMMANDS
 
 
 # Short options of these commands that take a value (`-t DIR`, `-m 644`;

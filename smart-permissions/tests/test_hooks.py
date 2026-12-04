@@ -7775,21 +7775,28 @@ def test_phase2_remote_exec():
     with open(os.path.join(work, 'diag.sh'), 'w') as f:
         f.write('ps aux | head\ndf -h\n')
     reqs = os.path.join(work, 'reqs.jsonl')
-    # 1.8.5: a fed script shown whole goes to the judge, which sees its text (owner, 2026-12-03)
-    check('remote: a script it feeds, shown in full → judged, confident → allow',
-          _run_cfg(PRETOOL, call(fed), cp, llm={'safe': True, 'confident': True}, requests_log=reqs), 'allow')
-    sent = json.dumps(_requests(reqs))
-    check('remote: …the judge was shown the script and the caution',
-          ('df -h' in sent, 'judged strictly; caution: its input comes from a file' in sent), (True, True))
+    check('remote: a script it feeds, even shown in full → explicit ask',
+          _run_cfg(PRETOOL, call(fed), cp, llm={'safe': True, 'confident': True}, requests_log=reqs,
+                   full=True), ('ask', True))
+    check('remote: …with no judge call (a file on its input is unseen)', _requests(reqs), [])
+    check('learner remote: a fed script → ask, no judge call',
+          (_run_cfg(LEARNER, call(fed), cp, llm={'safe': True, 'confident': True}, requests_log=reqs),
+           _requests(reqs)), ('ask', []))
+    # 1.8.5: /dev/null input and output pipes feed it nothing: judged (owner, 2026-12-03)
     cfg, cp = _fresh_cfg()
-    check('remote: …not confident → explicit ask',
-          _run_cfg(PRETOOL, call(fed), cp, llm={'safe': True}, full=True), ('ask', True))
-    cfg, cp = _fresh_cfg()
-    check('learner remote: a fed script shown whole → judged, confident → allow',
-          _run_cfg(LEARNER, call(fed), cp, llm={'safe': True, 'confident': True}), 'allow')
+    reqs = os.path.join(work, 'reqs-null.jsonl')
     check('remote: /dev/null input → judged, confident → allow',
           _run_cfg(PRETOOL, call('kubectl exec w -- node -v < /dev/null | head -3'), cp,
-                   llm={'safe': True, 'confident': True}), 'allow')
+                   llm={'safe': True, 'confident': True}, requests_log=reqs), 'allow')
+    check('remote: …the caution reaches the judge',
+          'judged strictly; caution: its input comes from another command' in json.dumps(_requests(reqs)), True)
+    cfg, cp = _fresh_cfg()
+    piped = '(sleep 2; cat diag.sh; sleep 5) | script -q o az containerapp exec -n w -g rg --command sh'
+    check('remote: a shown script piped in → judged, not confident → explicit ask',
+          _run_cfg(PRETOOL, call(piped), cp, llm={'safe': True}, full=True), ('ask', True))
+    cfg, cp = _fresh_cfg()
+    check('remote: …confident → allow', _run_cfg(PRETOOL, call(piped), cp, llm={'safe': True, 'confident': True}),
+          'allow')
     with open(os.path.join(work, 'big.sh'), 'w') as f:
         f.write('echo x\n' * 3000)
     check('remote: a truncated script → explicit ask',
@@ -8216,7 +8223,8 @@ def test_script_hazard_1_8_0():
         f.write(b'#!/bin/sh\n# ' + b'\xff' * 6000 + b'\necho hi\n')
     put('pyshebang.sh', '#!/usr/bin/env python3\nkubectl delete ns example\n')
     tear = 'az … delete in teardown.sh'
-    fed = 'the call has a redirect, a pipe or a heredoc: input the script may pass on'
+    fed = 'the call has a pipe or a heredoc: input the script may pass on'
+    infile = 'its input is read from a local file'  # 1.8.5: unseen, the developer's
     for cmd, want in [
             ('bash teardown.sh', (None, None, tear)),
             ('./teardown.sh', (None, None, tear)),
@@ -8229,8 +8237,8 @@ def test_script_hazard_1_8_0():
             ('./peekvar.sh', ('kubectl exec in peekvar.sh',
                               'part of it is built when it runs', None)),
             ('source teardown.sh', (None, None, tear)),
-            ('bash < peek.sh', ('kubectl exec in peek.sh', fed, None)),
-            ('./peek.sh < input.txt', ('kubectl exec in peek.sh', fed, None)),
+            ('bash < peek.sh', ('kubectl exec in peek.sh', infile, None)),
+            ('./peek.sh < input.txt', ('kubectl exec in peek.sh', infile, None)),
             ('./peek.sh | tee out.log', ('kubectl exec in peek.sh', fed, None)),
             ('bash -eo pipefail teardown.sh', (None, None, tear)),
             ('bash -oe pipefail teardown.sh', (None, None, tear)),
@@ -9381,61 +9389,100 @@ def test_prompt_reduction_1_8_5():
             (f"sed -n 100,140p {H}", False),
             (f"grep -n x README.md | head; sed -n 1,9p {H}", False),
             (f"sed -e 1d -e '$d' {H}", False),
+            (f"sed -n '/enabled/p' {H}", False),
+            (f"sed -n '1,/^}}/p;s/a/b/g' {H}", False),
+            (f"sed -n 1p {H} > /private/tmp/x/preview.txt", False),
+            (f"sed -n 1p $HOME/.claude/settings.json", False),
             (f"sed -i '' s/a/b/ {H}", True), (f"sed -ni s/a/b/p {H}", True),
             (f"sed -n 's/a/b/w {H}' /tmp/x", True), (f"sed -f x.sed {H}", True),
+            (f"sed -n '1r /tmp/y' {H}", True), (f"sed -n '/x/{{p;q}}' {H}", True),
+            (f'sed -n "$P" {H}', True), (f"sed $OPT 1p {H}", True), (f"sed -n `cat p` {H}", True),
             (f"sed --in-place=.bak s/a/b/ {H}", True), (f"sed -n 1p {H} > ~/.claude/settings.local.json", True),
             (f"echo 'see {H}' > /private/tmp/x/note.txt", False),
             (f"S=/private/tmp/x; cat >> $S/p.txt <<'EOF'\nDo not touch {H}.\nEOF", False),
+            (f"tee /private/tmp/x/notes.txt <<'EOF'\nsee {H}\nEOF", False),
             (f"cat > {H} <<'EOF'\n{{}}\nEOF", True), (f"echo '{{}}' > {H}", True),
             (f"T={H}; cat > $T <<'EOF'\n{{}}\nEOF", True), (f"T={H}; echo x > $T", True),
-            (f"F={H}; cat > $F <<EOF\nx\nEOF", True), (f"tee {H} < /tmp/x", True)]:
+            (f"F={H}; cat > $F <<EOF\nx\nEOF", True), (f"tee {H} < /tmp/x", True),
+            (f"tee -a {H} <<'EOF'\nx\nEOF", True)]:
         check(f'C9 1.8.5: {cmd[:50]!r}', p.bash_writes_to_config_path(cmd), want)
 
-    # a local engine's socket is this machine; any other endpoint stays remote
-    for cmd, local in [
-            ('DOCKER_HOST=unix:///Users/me/.docker/run/docker.sock docker exec web node -v', True),
-            ('DOCKER_HOST=unix:///var/run/docker.sock docker exec web ls', True),
-            ('DOCKER_HOST=tcp://10.0.0.5:2375 docker exec web ls', False),
-            ('DOCKER_HOST=unix:///tmp/fwd.sock docker exec web ls', False),
-            ('DOCKER_HOST=unix:///var/run/docker.sock docker -H tcp://h:2375 exec web ls', False),
-            ('DOCKER_HOST=unix:///var/run/docker.sock; unset DOCKER_HOST; docker exec web ls', False)]:
-        check(f'docker socket 1.8.5: {cmd[:50]}', p.remote_exec(cmd) is None, local)
+    # a local engine's socket is this machine, when the docker it runs sees it
+    sock = 'unix:///var/run/docker.sock'
+    # local: no remote exec; remote: one (a socket value docker may not see is an endpoint
+    # assigned in the command, which counts as remote)
+    for cmd, want in [
+            ('DOCKER_HOST=unix:///Users/me/.docker/run/docker.sock docker exec web node -v', 'local'),
+            (f'DOCKER_HOST={sock} docker exec web ls', 'local'),
+            (f'S=/x; export DOCKER_CONFIG=$S/cfg DOCKER_HOST={sock}; docker exec web ls; docker ps', 'local'),
+            ('DOCKER_HOST=tcp://10.0.0.5:2375 docker exec web ls', 'remote'),
+            ('DOCKER_HOST=unix:///tmp/fwd.sock docker exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock} docker -H tcp://h:2375 exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock}; unset DOCKER_HOST; docker exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock} DOCKER_CONTEXT=prod docker exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock} true; docker exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock}; docker exec web ls', 'remote'),
+            (f'(export DOCKER_HOST={sock}); docker exec web ls', 'remote'),
+            (f'docker ps; export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
+            (f'DOCKER_HOST={sock} docker ps; docker exec web ls', 'remote')]:
+        got = 'local' if p.remote_exec(cmd) is None else 'remote'
+        check(f'docker socket 1.8.5: {cmd[:60]}', got, want)
 
     # a wrapper script's file arguments are its payload too: shown to the judge
     base = os.path.realpath(tempfile.mkdtemp(prefix='sp-185-'))
     atexit.register(shutil.rmtree, base, ignore_errors=True)
-    for name, text in (('run_probe.sh', '#!/bin/sh\naz containerapp exec -n w -g rg --command "sh $1"\n'),
-                       ('q5.py', 'print(1)\n')):
+    files = {'run_probe.sh': '#!/bin/sh\ncat "$1" | az containerapp exec -n w -g rg --command sh\n',
+             'q5.py': 'print(1)\n',
+             'peekvar.sh': '#!/bin/sh\nkubectl exec -n prod "$POD" -- ls /srv\n',
+             'peekcp.sh': '#!/bin/sh\nkubectl cp ./d.sh prod/w:/tmp/d.sh\nkubectl exec -n prod w -- sh /tmp/d.sh\n',
+             'feed.sh': '#!/bin/sh\nkubectl exec -i -n prod w -- psql < q.sql\n',
+             'teardown.sh': '#!/bin/sh\naz group delete -n rg-x --yes\n'}
+    for i in range(14):
+        files[f'a{i}.sh'] = 'echo\n'
+    for name, text in files.items():
         with open(os.path.join(base, name), 'w') as f:
             f.write(text)
     found = [(os.path.basename(f), how) for f, how in p.script_files('./run_probe.sh q5.py out.txt', base)]
     check('wrapper: the file passed to it is collected',
           ('q5.py', 'passed to run_probe.sh') in found and ('run_probe.sh', 'run') in found, True)
-    for cmd, unseen in [('kubectl exec -i w -- bash < missing.sh', True),
-                        ('kubectl exec -i w -- bash < q5.py', False),
+    with p.using_state(p.CallState(*p.session_dirs({'cwd': base}))):
+        check('wrapper piping its argument: a caution for the judge',
+              p.script_hazard('./run_probe.sh q5.py > out.txt', base)[1] not in p._REMOTE_UNSEEN_GAPS, True)
+        # arguments never push a script it runs out of the scan
+        many = './run_probe.sh ' + ' '.join(f'a{i}.sh' for i in range(14)) + '; ./teardown.sh'
+        check('scan: script arguments never evict a script the call runs',
+              'teardown.sh' in str((p.script_hazard(many, base) or (None, None, None))[2]), True)
+        # an unseen gap anywhere decides the call, whatever caution came first
+        for cmd in ('./peekvar.sh; ./peekcp.sh', './peekcp.sh; ./peekvar.sh', './feed.sh',
+                    './peekvar.sh < q5.py'):
+            check(f'remote gap precedence: {cmd}', p.script_hazard(cmd, base)[1] in p._REMOTE_UNSEEN_GAPS, True)
+    for cmd, unseen in [('kubectl exec -i w -- bash < q5.py', True),
+                        ('kubectl exec -i w -- bash 0<"a b.sh"', True),
                         ('kubectl exec w -- node -v < /dev/null', False),
-                        ("cat > q5.py <<'EOF'\nx\nEOF\nkubectl exec -i w -- bash < q5.py", True),
-                        ('kubectl exec -i w -- bash < $F', True)]:
-        check(f'remote input seen 1.8.5: {cmd[:45]!r}',
-              p.remote_gap_unseen(p.remote_gap(cmd, p.remote_exec(cmd)), cmd, base), unseen)
+                        ('cat q5.py | kubectl exec -i w -- bash', False),
+                        ("bash <<'EOF'\nkubectl exec -i w -- bash < /tmp/diag\nEOF", True),
+                        ('kubectl exec w -- ls 2>&1 | tail -3', False)]:
+        check(f'remote input 1.8.5: {cmd[:45]!r}',
+              p.remote_gap(cmd, p.remote_exec(cmd)) in p._REMOTE_UNSEEN_GAPS, unseen)
 
-    # path_context: a note for the folders a call works in, and only those
+    # path_context: a note for the folders a call works in, and only those, naming its folder
     saved = dict(cx_notes.PATH_CONTEXT)
     cx_notes.PATH_CONTEXT.clear()
-    cx_notes.PATH_CONTEXT.update({os.path.join(base, 'proj*'): 'NOTE-A', '/nowhere/x': 'NOTE-B'})
+    glob = os.path.join(base, 'proj*')
+    cx_notes.PATH_CONTEXT.update({glob: 'NOTE-A', '/nowhere/x': 'NOTE-B'})
     try:
         check('path_context: cwd inside the folder', cx_notes.path_context_notes(
-            os.path.join(base, 'proj1', 'src'), {}), ['NOTE-A'])
+            os.path.join(base, 'proj1', 'src'), {}), [f'{glob}: NOTE-A'])
         check('path_context: a path the command names', cx_notes.path_context_notes(
-            '/elsewhere', {}, f'git -C {base}/proj2 push'), ['NOTE-A'])
+            '/elsewhere', {}, f'git -C {base}/proj2 push'), [f'{glob}: NOTE-A'])
         check('path_context: a file path', cx_notes.path_context_notes(
-            '/elsewhere', {'file_path': f'{base}/proj3/a.txt'}), ['NOTE-A'])
+            '/elsewhere', {'file_path': f'{base}/proj3/a.txt'}), [f'{glob}: NOTE-A'])
         check('path_context: no match', cx_notes.path_context_notes('/elsewhere', {}, 'ls /tmp'), [])
     finally:
         cx_notes.PATH_CONTEXT.clear()
         cx_notes.PATH_CONTEXT.update(saved)
 
-    # a nested repo cloned from the checkout it sits in: the judge is told so
+    # a nested repo whose remote is the checkout it sits in: the judge is told so
     run = lambda *a, cwd=None: subprocess.run(a, cwd=cwd, capture_output=True, check=True)  # noqa: E731
     top = os.path.join(base, 'top')
     os.makedirs(top)
@@ -9447,8 +9494,8 @@ def test_prompt_reduction_1_8_5():
     rmrf = 'rm' + ' -rf'
     loss = '\n'.join(cx_loss.loss_context(cx_loss.destructive_targets(
         f'{rmrf} {os.path.join(top, "artifacts", "tc")}', top), set(), time.monotonic() + 8))
-    check('loss: a nested clone of the enclosing checkout is named as one',
-          'is a local clone of that checkout' in loss, True)
+    check('loss: a nested repo fetching from the folder it sits in is named as such',
+          'a folder this repository sits inside' in loss, True)
 
 
 if __name__ == '__main__':

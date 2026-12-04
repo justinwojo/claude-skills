@@ -127,7 +127,9 @@ _COMMAND_PATH_RE = re.compile(r"(?<![\w.$-])(?:~/|/)[^\s'\"`;&|<>()$*?\[{]*")
 def path_context_notes(cwd, tool_input, command=None):
     """The developer's path_context sentences for the folders the call works
     in: its working directory, its file path, and the absolute or ~ paths a
-    command names. A note applies when a path is its folder or inside it."""
+    command names. A note applies when a path is its folder or inside it;
+    each comes back as "<folder glob>: <sentence>", so the judge sees which
+    folder it covers."""
     if not PATH_CONTEXT:
         return []
     paths = [cwd] + [tool_input.get(k) for k in ("file_path", "notebook_path", "path")]
@@ -146,8 +148,9 @@ def path_context_notes(cwd, tool_input, command=None):
             ancestors.append(p)
             p = os.path.dirname(p)
         for pattern, sentence in PATH_CONTEXT.items():
-            if sentence not in notes and any(fnmatch(a, pattern) for a in ancestors):
-                notes.append(sentence)
+            note = f"{one_line(pattern)}: {sentence}"
+            if note not in notes and any(fnmatch(a, pattern) for a in ancestors):
+                notes.append(note)
     return notes[:5]
 
 
