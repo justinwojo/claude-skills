@@ -9411,7 +9411,10 @@ def test_prompt_reduction_1_8_5():
             # round 3: words read off exactly; anything that expands or splits gets no relief
             (f"sed -e p '|' -n {H}", False), (f"sed -n '1,5p' {H} 2>/dev/null", False),
             (f"sed -e p \"'$X'\" {H}", True), (f"sed -e p ${{HOME:+-i}} {H}", True),
-            (f"sed -e p '|' -i {H}", True), (f"sed -n '$p' {H}", False)]:
+            (f"sed -e p '|' -i {H}", True), (f"sed -n '$p' {H}", False),
+            # round 4: a redirect inside the program is program text; zsh-expanding words get no relief
+            (f"sed -n '/ >out/p' {H}", False), (f"sed -n p ^x {H}", True), (f"sed -n p =x {H}", True),
+            (f"sed -n p {H} > /tmp/o.txt", False)]:
         check(f'C9 1.8.5: {cmd[:50]!r}', p.bash_writes_to_config_path(cmd), want)
 
     # a local engine's socket names this machine; whether or not the assignment
@@ -9437,7 +9440,10 @@ def test_prompt_reduction_1_8_5():
                 (f'(export DOCKER_HOST={sock}); /usr/bin/docker exec web ls', 'local'),
                 # a DOCKER_CONFIG set apart from the socket may select another context
                 (f'export DOCKER_CONFIG=/x; [ -f y ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote'),
-                (f'DOCKER_CONFIG=/x docker ps; DOCKER_HOST={sock} docker exec web ls', 'remote')]),
+                (f'DOCKER_CONFIG=/x docker ps; DOCKER_HOST={sock} docker exec web ls', 'remote'),
+                # round 4: both in one export only; the value is the whole word
+                (f'DOCKER_CONFIG=/x DOCKER_HOST={sock}; docker exec web ls', 'remote'),
+                (f'DOCKER_HOST="{sock}"x docker exec web ls', 'remote')]),
                 ('prod-aks', [
                 (f'DOCKER_HOST={sock} docker exec web ls', 'remote'),
                 (f'[ -f x ] && export DOCKER_HOST={sock}; docker exec web ls', 'remote')])]:
@@ -9446,9 +9452,15 @@ def test_prompt_reduction_1_8_5():
             for cmd, want in cases:
                 got = 'local' if p.remote_exec(cmd) is None else 'remote'
                 check(f'docker socket 1.8.5 ({current or "default"}): {cmd[:60]}', got, want)
+        # an inherited host:port is tcp to docker
+        os.environ['DOCKER_HOST'] = 'build-box:2375'
+        check('docker socket 1.8.5: an inherited host:port is remote',
+              p.remote_exec(f'DOCKER_HOST={sock} true; docker exec web ls') is not None, True)
     finally:
-        os.environ.pop('DOCKER_CONFIG', None)
+        for k in ('DOCKER_CONFIG', 'DOCKER_HOST'):
+            os.environ.pop(k, None)
         os.environ.update({k: v for k, v in saved.items() if v is not None})
+        shutil.rmtree(cfg_dir, ignore_errors=True)
 
     # a wrapper script's file arguments are its payload too: shown to the judge
     base = os.path.realpath(tempfile.mkdtemp(prefix='sp-185-'))
@@ -9476,7 +9488,8 @@ def test_prompt_reduction_1_8_5():
               'teardown.sh' in str((p.script_hazard(many, base) or (None, None, None))[2]), True)
         # an unseen gap anywhere decides the call, whatever caution came first
         for cmd in ('./peekvar.sh; ./peekcp.sh', './peekcp.sh; ./peekvar.sh', './feed.sh',
-                    './peekvar.sh < q5.py'):
+                    './peekvar.sh < q5.py', "./peekvar.sh <<EOF\n$(cat x) < q5.py\nEOF",
+                    './peekvar.sh @q5.py'):
             check(f'remote gap precedence: {cmd}', p.script_hazard(cmd, base)[1] in p._REMOTE_UNSEEN_GAPS, True)
         # a script found only inside $(…) is scanned whatever the arguments
         with open(os.path.join(base, 'tdown'), 'w') as f:
