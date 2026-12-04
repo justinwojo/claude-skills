@@ -57,7 +57,7 @@ from .judge import (
 )
 from .core import (
     evaluate_bash, evaluate_file_path, evaluate_web_fetch, bash_parse_uncertain,
-    human_required_reason, remote_exec, remote_gap, script_hazard, session_dirs,
+    remote_gap_unseen, human_required_reason, remote_exec, remote_gap, script_hazard, session_dirs,
 )
 from .context import build_llm_context
 
@@ -263,11 +263,15 @@ def _main(state):
     if script_gap and not gap:
         remote, gap = in_script, script_gap
     remote = remote or in_script
-    if gap:  # a payload the judge can't see: the developer's, no judge call
+    if gap and _quietly(remote_gap_unseen, gap, tool_input.get("command"), state.cwd) is not False:
+        # a payload the judge is never shown: the developer's, no judge call
         shown = f"Remote or production execution ({remote}): {gap}"
         log_decision("permission_request", tool, tool_input, "ask", "rule",
                      shown, duration_ms=_elapsed_ms(start), rule_reason=reason, state=state)
         _developer_prompt(state, input_data, tool, tool_input, shown, start, reason)
+    if remote:  # any other gap: a caution for the judge, which is shown the local files
+        reason = f"{reason}; Remote or production execution ({remote}): judged strictly" \
+            + (f"; caution: {gap}" if gap else "")
     decision, llm_reason, info = llm_evaluate(
         tool, tool_input, timeout=15, context=build_llm_context(input_data, state),
         rule_reason=reason, script_texts=state.script_texts)

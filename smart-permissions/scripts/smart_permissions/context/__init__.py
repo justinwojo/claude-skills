@@ -28,7 +28,8 @@ from .provenance import (
 from .loss import destructive_targets, loss_context
 from .scripts import script_context
 from .notes import (
-    _TEMP_PATH_RE, _mcp_context_notes, live_hook_note, subagent_brief, temp_privacy_context,
+    _TEMP_PATH_RE, _mcp_context_notes, live_hook_note, path_context_notes, subagent_brief,
+    temp_privacy_context,
 )
 
 
@@ -54,6 +55,11 @@ def build_llm_context(input_data, state):
         if notes:
             parts.append("The developer's notes on this tool (mcp_context in their config):\n"
                          + "\n".join(f"- {n}" for n in notes))
+    notes = _quietly(path_context_notes, cwd, tool_input, command)
+    if notes:
+        parts.append("The developer's notes on the folders this call works in (path_context in "
+                     "their config; standing instructions from the developer):\n"
+                     + "\n".join(f"- {n}" for n in notes))
     context_deadline = time.monotonic() + GIT_CONTEXT_BUDGET_S  # scripts and git share it
     if isinstance(command, str):
         scripts = script_context(command, cwd, context_deadline, state.script_texts)

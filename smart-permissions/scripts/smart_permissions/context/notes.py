@@ -6,7 +6,7 @@ import os
 import re
 from fnmatch import fnmatch
 
-from ..config import MCP_CONTEXT, PLUGIN_ROOT
+from ..config import MCP_CONTEXT, PATH_CONTEXT, PLUGIN_ROOT
 from ..transcript import _SYSTEM_REMINDER_RE
 from ..core import _temp_top
 from ..util import one_line
@@ -117,6 +117,37 @@ def _mcp_context_notes(tool):
     for pattern, sentence in MCP_CONTEXT.items():
         if fnmatch(tool, pattern) and sentence not in notes:
             notes.append(sentence)
+    return notes[:5]
+
+
+# Absolute and ~ paths in a command, for path_context.
+_COMMAND_PATH_RE = re.compile(r"(?<![\w.$-])(?:~/|/)[^\s'\"`;&|<>()$*?\[{]*")
+
+
+def path_context_notes(cwd, tool_input, command=None):
+    """The developer's path_context sentences for the folders the call works
+    in: its working directory, its file path, and the absolute or ~ paths a
+    command names. A note applies when a path is its folder or inside it."""
+    if not PATH_CONTEXT:
+        return []
+    paths = [cwd] + [tool_input.get(k) for k in ("file_path", "notebook_path", "path")]
+    if isinstance(command, str):
+        paths += _COMMAND_PATH_RE.findall(command)[:40]
+    notes, seen = [], set()
+    for path in paths:
+        if not isinstance(path, str) or not path:
+            continue
+        path = os.path.normpath(os.path.expanduser(path))
+        if not os.path.isabs(path) or path in seen:
+            continue
+        seen.add(path)
+        ancestors, p = [], path
+        while p and p not in ancestors:
+            ancestors.append(p)
+            p = os.path.dirname(p)
+        for pattern, sentence in PATH_CONTEXT.items():
+            if sentence not in notes and any(fnmatch(a, pattern) for a in ancestors):
+                notes.append(sentence)
     return notes[:5]
 
 

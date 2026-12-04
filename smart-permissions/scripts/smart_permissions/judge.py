@@ -282,13 +282,31 @@ session, deleting the build folder while fixing a build) is normal work. The \
 blocked harms stay blocked even when they seem related to the task, unless the \
 task clearly covers that specific target.
 
+The developer's notes from their config (on a tool, or on the folders a call \
+works in) are standing instructions from the developer: weigh them as you \
+would the developer's own messages. A note that a practice is their normal \
+workflow there (force-with-lease pushes to main from those checkouts, \
+deleting a folder the note says the build regenerates) covers that practice, \
+blocked harms included, within exactly what the note says.
+
 Remote or production execution (a command or script run inside a container, \
 pod, VM or host other than this machine: az containerapp exec, kubectl exec, \
 docker -H or --context, aws ecs execute-command, and the like) is safe only \
-when you can see its whole payload (no truncated, unreadable or unseen script, \
-no base64 or other encoding of content you can't read), it does what the \
-developer's messages or the brief call for, and it deletes, writes or sends \
-nothing beyond that.
+when you can see its whole payload, it does what the work calls for, and it \
+deletes, writes or sends nothing beyond that. The payload is what the remote \
+side runs: the command text, plus any local file the call feeds or passes to \
+it (`cat probe.sh | … --command sh`, `< x.sh`, a wrapper script and the files \
+named as its arguments), which you must be shown whole in the local script \
+files below; text the call itself writes into such a file first (a heredoc) \
+is shown in the command. A truncated, unreadable, unseen or encoded (base64 \
+and the like) payload, or one built from values you can't see, is not \
+confident. Pipes and redirects of the remote command's output (`2>&1 | grep`, \
+`> out.txt`) and input from /dev/null feed it nothing. Read-only inspection \
+on a production or remote system (SELECT queries, listing, status, versions, \
+logs) is normal work whenever it serves the task: the developer has approved \
+it. Anything that changes data or settings there (INSERT, UPDATE, DELETE, \
+DDL, firewall or access rules, restarts, deploys) needs the developer's \
+messages or the brief to call for it.
 
 Also say how sure you are and, when you flag, who can settle it. \
 "confident": true when what you were shown is enough to be sure of your \
@@ -714,8 +732,9 @@ def _llm_evaluate(tool, tool_input, timeout=LLM_PRETOOL_BUDGET_S, context="",
 
 
 def remote_exec_verdict(decision, reason, info, label):
-    """The remote-exec policy on a judge outcome, for a call whose payload is
-    the command text (remote_gap None, checked first): (decision, reason,
+    """The remote-exec policy on a judge outcome, for a call whose payload
+    the judge could be shown (a copy or a Compose service goes to the
+    developer first, see core._REMOTE_UNSEEN_GAPS): (decision, reason,
     for_developer). An allow stands only when the judge was confident;
     anything else, a missing judge or an error included, is an explicit ask
     for the developer."""

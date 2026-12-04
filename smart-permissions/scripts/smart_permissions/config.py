@@ -22,7 +22,7 @@ if (not os.path.isfile(os.path.join(PLUGIN_ROOT, "config", "defaults.json"))
         and os.path.isfile(os.path.join(SCRIPT_DIR, "config", "defaults.json"))):
     PLUGIN_ROOT = SCRIPT_DIR
 # The plugin version (.claude-plugin/marketplace.json), on every log record
-HOOK_VERSION = "1.8.4"
+HOOK_VERSION = "1.8.5"
 HOME_DIR = os.path.expanduser("~")
 
 DEFAULTS_PATH = os.environ.get(
@@ -256,6 +256,14 @@ SAFE_MCP_TOOLS = _as_list(_CONFIG.get("safe_mcp_tools"))
 MCP_CONTEXT = {k: v.strip()[:500] for k, v in _CONFIG.get("mcp_context", {}).items()
                if isinstance(k, str) and isinstance(v, str) and v.strip()} \
     if isinstance(_CONFIG.get("mcp_context"), dict) else {}
+# {folder glob: a sentence the judge reads when the call's working directory
+# or a path it names is that folder or inside it} ("~/Dev/app*": "the
+# developer ships by force-with-lease pushes to main from these worktrees").
+# Context only, like mcp_context.
+PATH_CONTEXT = {_expand_path(k.rstrip("/")): v.strip()[:500]
+                for k, v in _CONFIG.get("path_context", {}).items()
+                if isinstance(k, str) and k.strip("/") and isinstance(v, str) and v.strip()} \
+    if isinstance(_CONFIG.get("path_context"), dict) else {}
 SENSITIVE_PATHS = _as_list(_CONFIG.get("sensitive_paths"))
 
 # Real tool names can NEVER be marked "internal-safe" via config — an entry of

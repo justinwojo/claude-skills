@@ -910,6 +910,8 @@ SCRIPTS = {
     'teardown.sh': ('#!/bin/bash\nset -e\naz group delete -n rg-example-dev --yes\n', 0o755),
     'peek.sh': ('#!/bin/sh\nkubectl exec -n prod web-1 -- ls /srv\n', 0o755),
     'peekvar.sh': ('#!/bin/sh\nkubectl exec -n prod "$POD" -- ls /srv\n', 0o755),
+    'peekcp.sh': ('#!/bin/sh\nkubectl cp ./d.sh prod/web-1:/tmp/d.sh\nkubectl exec -n prod web-1 -- sh /tmp/d.sh\n',
+                  0o755),
     'build.sh': ('#!/bin/sh\nnpm test\n', 0o755),
 }
 
@@ -970,8 +972,19 @@ def p_gate_remote_script_confident(c):
 @case
 def p_gate_remote_gap_no_judge(c):
     sb = Sandbox(files=SCRIPTS)
+    s = run(sb, 'pretool', sb.bash('./peekcp.sh'), judge=[SURE])
+    expect(c, 1, s, out='ask', judge=0, events=[('pretool', 'ask', 'rule', 'remote-exec')], flags=['<this-call>'],
+           reason_has='it copies files whose contents are not shown')
+    return [s]
+
+
+@case
+def p_gate_remote_built_judged(c):
+    # 1.8.5: a value built at run time is a caution for the judge, which is shown the script
+    sb = Sandbox(files=SCRIPTS)
     s = run(sb, 'pretool', sb.bash('./peekvar.sh'), judge=[SURE])
-    expect(c, 1, s, out='ask', judge=0, events=[('pretool', 'ask', 'rule', 'remote-exec')], flags=['<this-call>'])
+    expect(c, 1, s, out='allow', judge=1, events=[('pretool', 'allow', 'llm')],
+           judge_has=['judged strictly; caution: part of it is built when it runs', 'kubectl exec -n prod "$POD"'])
     return [s]
 
 
@@ -1395,7 +1408,7 @@ def l_ambiguous_parse_no_judge(c):
 @case
 def l_remote_gap_no_judge(c):
     sb = Sandbox(files=SCRIPTS)
-    s = run(sb, 'learner', lcall(sb, './peekvar.sh'), judge=[SURE])
+    s = run(sb, 'learner', lcall(sb, './peekcp.sh'), judge=[SURE])
     expect(c, 1, s, out=None, judge=0, events=[('permission_request', 'ask', 'rule')])
     return [s]
 

@@ -630,9 +630,11 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
         if stdin and stdin[0] == "file":  # `bash x.sh < y`: y is x.sh's input, not code
             add(_unquote_word(stdin[1]), f"read by {name}" if op else f"fed on stdin to {name}",
                 base, check=True)
+        script = None
         if runner:
             if op:
                 add(op, f"run by {name}", base)
+                script = op
         elif name in ("source", "."):
             add(args[0] if args else "", "sourced", base)
         elif name in _SCRIPT_READERS:
@@ -642,6 +644,12 @@ def script_files(command, cwd, deadline=None, limit=SCRIPT_CONTEXT_MAX_FILES):
                 add(op, f"read by {name}", base, check=True)
         elif "/" in tokens[k] and os.path.dirname(tokens[k]) not in _SYSTEM_BIN_DIRS:
             add(tokens[k], "run", base, check=True)
+            script = tokens[k]
+        if script:  # `./run_probe.sh q5.py out`: a script file passed to it is its payload too
+            rest = args[args.index(script) + 1:] if script in args else args
+            for word in rest[:8]:
+                if not word.startswith("-"):
+                    add(word, f"passed to {os.path.basename(script)}", base, check=True)
     for m in itertools.islice(_SHELL_SCRIPT_NAME_RE.finditer(spelled), 20):
         if time.monotonic() > deadline or len(found) >= limit:
             break
@@ -1612,9 +1620,24 @@ def remote_exec(command):
     return next(_remote_execs(command), None)
 
 
+def _docker_host_local(command):
+    """True when `command` sets DOCKER_HOST once, to a local engine's unix
+    socket (`unix:///…/docker.sock`: Docker Desktop, colima, OrbStack,
+    /var/run), and names it nowhere else (no unset, no second value)."""
+    hosts = re.findall(r"\bDOCKER_HOST=(['\"]?)([^\s'\";&|]*)\1", command)
+    return len(hosts) == 1 and re.fullmatch(r"unix:///[^\s]*/docker\.sock", hosts[0][1]) is not None \
+        and len(re.findall(r"\bDOCKER_HOST\b", command)) == 1
+
+
 def _names_docker_endpoint(command):
     """True when `command` itself points docker or podman somewhere other than
-    the local engine: an endpoint variable assigned, or a remote `context use`."""
+    the local engine: an endpoint variable assigned, or a remote `context use`.
+    DOCKER_HOST set to a unix socket is this machine's engine (it outranks the
+    context, so a DOCKER_CONFIG or DOCKER_CONTEXT beside it changes nothing);
+    one set any other way, or more than once, counts as remote."""
+    if _docker_host_local(command):
+        return bool(re.search(r"\bCONTAINER_(?:HOST|CONNECTION)=", command)) \
+            or any(c not in _DOCKER_LOCAL_CONTEXTS for c in re.findall(r"\bcontext\s+use\s+(\S+)", command))
     return bool(re.search(r"\b(?:DOCKER_(?:HOST|CONTEXT|CONFIG)|CONTAINER_(?:HOST|CONNECTION))=", command)) \
         or any(c not in _DOCKER_LOCAL_CONTEXTS for c in re.findall(r"\bcontext\s+use\s+(\S+)", command))
 
@@ -1630,7 +1653,8 @@ def _remote_execs(command, env_remote=None):
             or bool(re.match(r"(?:tcp|ssh|https?)://", os.environ.get("DOCKER_HOST", ""))) \
             or os.environ.get("DOCKER_CONTEXT", "") not in _DOCKER_LOCAL_CONTEXTS \
             or bool(os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"))
-        if not env_remote and re.search(r"\b(?:docker|podman)\b", command):
+        if not env_remote and re.search(r"\b(?:docker|podman)\b", command) \
+                and not _docker_host_local(command):
             env_remote = _docker_current_context() not in _DOCKER_LOCAL_CONTEXTS
     command = _constant_text(command) or command  # `K=kubectl; "$K" exec …`
     for words in _commands_words(command):
@@ -1782,6 +1806,52 @@ _REMOTE_FILE_ARG_RE = re.compile(r"""(?:^|[\s=])['"]?(?:@|fileb?://)['"]?[^\s'";
                                  r"""|(?:^|[\s;&|(])(?:source|\.)\s""")
 
 
+# Gaps the judge is never shown the payload behind: these come to the
+# developer without a judge call. Every other gap goes to the judge as a
+# caution, with the local files the call runs or reads shown to it.
+_REMOTE_UNSEEN_GAPS = frozenset({"it copies files whose contents are not shown",
+                                 "its service's command and settings come from a local compose file",
+                                 "it could not be read", "its payload could not be read", "no command",
+                                 "the call writes the script first",
+                                 "the judge is not shown all of the script",
+                                 "it reads a file it names (@file, file://, a URI or a sourced file)"})
+_REMOTE_INPUT_GAP = "its input comes from a file or another command"
+# `< file` and `0< file` (not a heredoc, a here-string, `<&` or `<(`)
+_REMOTE_REDIRECT_IN_RE = re.compile(r"(?<![<\d])0?<(?![<&(])\s*(['\"]?)([^\s'\";&|()<>]+)\1")
+
+
+def remote_gap_unseen(gap, command, cwd=None, deadline=None):
+    """Whether remote-exec `gap` (remote_gap, script_hazard) leaves the
+    payload unseen by the judge, so the call is the developer's without a
+    judge call: an _REMOTE_UNSEEN_GAPS gap, or an input gap whose `< file`
+    is not a file script_context shows whole (missing, over its limits, a
+    name built at run time, or written by the call itself). /dev/null feeds
+    nothing. Any other gap goes to the judge as a caution."""
+    if gap in _REMOTE_UNSEEN_GAPS:
+        return True
+    if gap != _REMOTE_INPUT_GAP or not isinstance(command, str):
+        return False
+    targets = [m[2] for m in _REMOTE_REDIRECT_IN_RE.finditer(_outside_heredocs(command))
+               if m[2] != "/dev/null"]
+    if not targets:
+        return False
+    cwd = cwd if cwd is not None else current_state().cwd
+    files = script_files(command, cwd, deadline, SCRIPT_CONTEXT_MAX_FILES)[:SCRIPT_CONTEXT_MAX_FILES]
+    fed = {os.path.basename(p): p for p, how in files if how.startswith("fed on stdin")}
+    written, written_names = _written_files(command, cwd)
+    budget = SCRIPT_CONTEXT_TOTAL_BYTES
+    for target in targets:
+        name = os.path.basename(target)
+        path = fed.get(name)
+        if path is None or path in written or name in written_names:
+            return True
+        shown, note = _read_script(path, min(SCRIPT_CONTEXT_MAX_BYTES, max(budget, 0)))
+        if shown is None or "TRUNCATED" in note:
+            return True
+        budget -= len(shown.encode("utf-8", "replace"))
+    return False
+
+
 def remote_payload_gap(command, label, env_remote=None):
     """Why the judge can't see all that remote exec `command` (`label`, from
     remote_exec) runs, or None when the payload is the command text itself.
@@ -1809,10 +1879,12 @@ def remote_payload_gap(command, label, env_remote=None):
             break
     else:
         return "it could not be read"
+    if _REMOTE_FILE_ARG_RE.search(text):
+        return "it reads a file it names (@file, file://, a URI or a sourced file)"
     if _REMOTE_INPUT_RE.search("\n".join(outside)):
-        return "its input comes from a file or another command"
-    if _REMOTE_BUILT_RE.search(text) or _REMOTE_FILE_ARG_RE.search(text):
-        return "part of it is read from a file or built when it runs"
+        return _REMOTE_INPUT_GAP
+    if _REMOTE_BUILT_RE.search(text):
+        return "part of it is built when it runs"
     return None
 
 
@@ -2085,13 +2157,18 @@ def _main(state):
             said = f"Runs a local script that deletes cloud, production or remote resources ({destroy})"
             reason = f"{reason}; {said}" if decision == "ask" else f"{said}: judged"
             decision = "ask"
-        if gap:  # the developer's whatever the judge says: it never sees the payload
+        if gap and _quietly(remote_gap_unseen, gap, tool_input.get("command"), state.cwd) is not False:
+            # the developer's whatever the judge says: it never sees the payload
             shown = f"Remote or production execution ({remote}): {gap} — confirm it yourself"
             _ask_developer(state, tool, tool_input, shown, shown, start, "rule", None,
                            reason if decision == "ask" else None, hold="remote-exec")
             return
-        if remote and decision == "allow":
-            decision, reason = "ask", f"Remote or production execution ({remote}): judged strictly"
+        if remote:  # judged strictly; any other gap goes to the judge as a caution, with the
+            # local files the call runs or reads shown (script_context)
+            said = f"Remote or production execution ({remote}): judged strictly" \
+                + (f"; caution: {gap}" if gap else "")
+            reason = f"{reason}; {said}" if decision == "ask" else said
+            decision = "ask"
 
     # If local rules can't decide, hand off to LLM (if configured).
     if decision == "ask":
@@ -2369,7 +2446,7 @@ def _has_output_redirect(cmd):
 # Commands that only read their file arguments (none has a write flag such as
 # `sort -o`, `sed -i` or awk's `print > f`): with one of these, a config path
 # among the arguments is read, and only a redirect TO a config path writes it.
-_CONFIG_READERS = frozenset({"cat", "wc", "jq", "grep", "egrep", "fgrep", "rg",
+_CONFIG_READERS = frozenset({"cat", "echo", "printf", "wc", "jq", "grep", "egrep", "fgrep", "rg",
                              "head", "tail", "cut", "diff", "cmp", "stat", "ls",
                              "file", "shasum", "md5", "md5sum", "sha256sum"})
 
@@ -2758,8 +2835,12 @@ def _bash_writes_config(command):
             return names
         views = _heredoc_views(command)
         relieve = not _coding_cookie(command)
+        # a config path the command names outside heredoc bodies (`T=~/.claude/…;
+        # cat > $T <<EOF`): a redirect to a target built at run time may reach it
+        outside = _references_always_ask_path(_outside_heredocs(command))
         for cmd in _iter_commands(command):
-            if cmd is None and names or cmd is not None and _writes_config(views.get(cmd, cmd), relieve):
+            if cmd is None and names or cmd is not None and _writes_config(
+                    views.get(cmd, cmd), relieve, whole_named=outside):
                 return True
     except Exception:
         return names  # fail closed when the command names a config path
@@ -2793,7 +2874,45 @@ def _heredoc_views(command):
     return views
 
 
-def _writes_config(cmd, relieve=True, in_script=False):
+# Commands that copy text to their output: a config path in their heredoc
+# body or their words is data they print, never a file they write.
+_TEXT_COPIERS = frozenset({"cat", "echo", "printf", "tee"})
+
+
+def _sed_may_write(words):
+    """True unless sed `words` (with `sed` first) provably write no file: no
+    in-place option, no script file, and no `w`/`W`/`e` anywhere in its
+    expressions (the commands that write a file or run one)."""
+    args, exprs, j = words[1:], [], 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            exprs += args[j + 1:j + 2] if not exprs else []
+            break
+        if a.startswith("--"):
+            opt, eq, val = a.partition("=")
+            if opt.startswith(("--in-place", "--file")) or opt not in (
+                    "--quiet", "--silent", "--expression", "--regexp-extended", "--posix",
+                    "--separate", "--unbuffered", "--null-data", "--debug", "--sandbox"):
+                return True
+            if opt == "--expression":
+                exprs.append(val if eq else (args[j + 1] if j + 1 < len(args) else ""))
+                j += 0 if eq else 1
+        elif a.startswith("-") and len(a) > 1:
+            flags = a[1:]
+            if not re.fullmatch(r"[nErsuze]+", flags.split("e", 1)[0] + ("e" if "e" in flags else "")):
+                return True  # -i, -I, -f, -l N, anything unknown
+            if "e" in flags:
+                rest = flags.split("e", 1)[1]
+                exprs.append(rest or (args[j + 1] if j + 1 < len(args) else ""))
+                j += 0 if rest else 1
+        elif not exprs:
+            exprs.append(a)  # the script, when no -e gave one
+        j += 1
+    return not exprs or any(re.search(r"[wWe]", e) for e in exprs)
+
+
+def _writes_config(cmd, relieve=True, in_script=False, whole_named=False):
     """C9 for one simple command (see bash_writes_to_config_path). Python
     code that writes no config path (see _python_writes_no_config) only
     reads the config paths it names: it is taken out before the rest is
@@ -2813,11 +2932,13 @@ def _writes_config(cmd, relieve=True, in_script=False):
             return True  # Python that names a config file and may write it
     if _redirect_reaches_config(cmd):
         return True
-    if named and _has_output_redirect(cmd) and _redirect_writes_config(cmd):
-        return True
     inner = _resolve_through_wrappers(cmd)
     first = get_first_command_word(inner) or get_first_command_word(cmd)
     name = os.path.basename(first) if first else ""
+    # a printer's heredoc body is the data it writes: a path named there is no target
+    named_line = _references_always_ask_path(_outside_heredocs(cmd)) if name in _TEXT_COPIERS else named
+    if (named_line or whole_named) and _has_output_redirect(cmd) and _redirect_writes_config(cmd):
+        return True
     if name in _COPY_COMMANDS:
         return _copy_writes_config(inner)
     if name == "script" and not in_script:
@@ -2830,6 +2951,8 @@ def _writes_config(cmd, relieve=True, in_script=False):
         for word in _command_line(inner)[0][1:]:
             if re.search(r"\s", word) and bash_writes_to_config_path(word):
                 return True  # a `-c` string: shell code of its own
+    if name == "sed" and named:
+        return _sed_may_write(_command_line(inner)[0] or ["sed"])
     return named and name in _FILE_WRITER_COMMANDS
 
 

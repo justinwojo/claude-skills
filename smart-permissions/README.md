@@ -307,16 +307,22 @@ console`, `heroku run`, `docker`/`podman`/`docker-compose` on a remote host:
 also inside `script -c`) is judged
 strictly, even when your `safe_commands` would allow it. It runs without a
 prompt only when the judge is confident (`confident: true`) that it does what
-your messages or the brief ask and nothing more, and the whole payload is in
-the command text itself (inline, or a heredoc). A payload read from a local
-file or another command (`< diag.sh`, a pipe, `--scripts @file`, `file://…`,
-`--script-uri`, `source`, a Compose `run` whose service is defined in a local
-compose file), anything with a `$` or a backtick (a variable or
-`$(…)` filled in when it runs), or a file copy comes to you directly, with no
-judge call: its payload never goes to the judge. Quoting is not parsed for
-this, so a quoted pipe (`sh -c "ps | grep x"`) or a literal `$` asks too. Anything else (a flag, an unsure
-verdict, no judge, an error) is an explicit ask that the PermissionRequest
-hook leaves to you.
+your messages or the brief ask and nothing more, and it has seen the whole
+payload: the command text and the local files fed or passed to it, which the
+judge is shown. Read-only inspection (`SELECT`s, listings, status, versions,
+logs) is approved when it serves the task; a change (writes, DDL, firewall or
+access rules, restarts, deploys) needs your messages or the brief to call for
+it. A payload the judge can't be shown comes to you directly, with no judge
+call: a file copy, `--scripts @file`, `file://…`, `--script-uri`, `source`, a
+Compose `run` whose service is defined in a local compose file, a `< file`
+that is missing, over the script limits or written by the same call, and a
+script the call writes first or that is not shown whole. A pipe into the
+command, a `< file` that is shown, or a `$` (a value filled in when it runs)
+goes to the judge as a caution; output pipes, output redirects and
+`< /dev/null` feed the remote command nothing. `DOCKER_HOST=unix:///…/docker.sock`
+(a local engine's socket) is this machine, not a remote host. Anything else (a
+flag, an unsure verdict, no judge, an error) is an explicit ask that the
+PermissionRequest hook leaves to you.
 Remote execution is never held. Plain `ssh host cmd` is not in this class.
 
 **Local scripts.** Running a project script (`./deploy.sh`, `bash x.sh`, `sh
@@ -325,9 +331,9 @@ the hooks read the script before allowing it: a local shell script the call
 runs, sources or feeds to a shell (up to 12 of them, 64 KB each, only regular
 files you own) is scanned for the remote-execution commands above and for deleting
 cloud, production or remote resources. A remote exec inside it gets the strict
-policy above, judged on the script's text (a script with a `$`, a pipe or a
-redirect, one the judge is not shown whole, a call with a redirect, a pipe or
-a heredoc, or one the call writes first comes to you without a judge call); a cloud delete
+policy above, judged on the script's text and the files passed to it
+(`./run_probe.sh q5.py` shows both; one the judge is not shown whole, or one
+the call writes first, comes to you without a judge call); a cloud delete
 inside it goes to the judge instead of being allowed, comes to you when the
 judge gives no answer, and a flag on it is never held. A script that can't be
 read or is over 64 KB keeps the rules' answer, and so does a script in another
@@ -488,6 +494,7 @@ Your personal config lives at `~/.claude/smart-permissions-config.json`. It's ge
 | `allowed_web_domains` | string array | Domains auto-allowed for WebFetch (subdomains included) |
 | `safe_mcp_tools` | string array | MCP tool name patterns auto-allowed (supports glob wildcards) |
 | `mcp_context` | object | `{"MCP tool glob": "sentence"}`: a note the LLM judge reads with each call to a matching MCP tool (see [MCP tool permissions](#mcp-tool-permissions)). Context only, never an allow. Empty by default. |
+| `path_context` | object | `{"folder glob": "sentence"}`: a note the LLM judge reads with each call whose working directory, file path or a path its command names is that folder or inside it (`{"~/Dev/app*": "I ship by force-with-lease pushes to main from these worktrees after validating"}`). The judge weighs it as your standing instruction, within exactly what it says. Context only, never an allow. Empty by default. |
 | `safe_internal_tools` | string array | Claude Code / harness internal tools auto-allowed (no side effects outside the harness) |
 | `sensitive_paths` | string array | Write/Edit to a path containing one is denied (substring match); Read/Glob/Grep of one, and Bash commands naming one, go to the LLM (matched where a path component ends, case-insensitive: `/.env` matches `.env.local`, not `.envrc`) |
 | `always_ask_write_paths` | string array | Path substrings that always prompt on Write/Edit (permission-config self-escalation guard, C9). **Not subtractable.** |
@@ -742,6 +749,13 @@ Windows is supported with automatic loading of `config/defaults-windows.json` (P
 - macOS, Linux, or Windows
 
 ## Changelog
+
+- **1.8.5 (2026-12-03) — fewer needless prompts.**
+  - Remote and production execution: a payload the judge is shown goes to the judge, not to you. A wrapper script's file arguments (`./run_probe.sh q5.py out`) are shown with it; a `< file` that is shown, a pipe into the command, or a `$` filled in when it runs is a caution for the judge, which must still be confident; output pipes, output redirects and `< /dev/null` feed it nothing. Read-only inspection of production (`SELECT`s, listings, status, logs) is approved when it serves the task; changes still need your messages or the brief to call for them. A payload the judge can't see (a copy, `@file`, `file://`, `source`, a compose service, a `< file` missing, too long or written by the call, a script written first or not shown whole) still comes to you without a judge call. Before, every pipe, redirect or `$` came to you: about 80 of 94 prompts on one machine over two days.
+  - `DOCKER_HOST=unix:///…/docker.sock`, set once in the command and named nowhere else, is a local engine: `docker exec` there is not remote execution.
+  - Permission-config writes (C9): `sed` is a writer only with `-i`, `--in-place`, `-f` or a `w`/`W`/`e` command; `echo` and `printf` redirected to a file are no config write when only their text names a config path; and a config path in a `cat`/`tee` heredoc body is data, not the target. A redirect to a variable target counts as a config write when the command names a config path outside heredoc bodies (`T=<config path>; cat > $T <<EOF`, which 1.8.4 missed).
+  - New `path_context` config key: a note the judge reads for calls in a folder, weighed as your standing instruction (for example, that force-with-lease pushes to main are how you ship from those checkouts). Context only.
+  - A delete whose target holds a nested repository cloned from the checkout it sits in tells the judge so: a build's disposable copy of its own checkout.
 
 - **1.8.4 (2026-11-24) — a script on another machine is shown as this session wrote it.**
   - An MCP call whose `command` runs a script file on another machine by its absolute path (`powershell -File C:\…\run.ps1`) gets the text this session wrote to that path through the same server's write tool, in the same transcript pass as 1.8.1's cleanup history: the latest whole write before the call (one in the same message counts) and the appends after it, bounded and redacted like script text, between lines marked with a random token, with when it was written, what the write returned, whether a write was sent before an earlier one's result (which then took effect last is not known), and the later calls there that name the path or its folder. "Before the call" is surely before it in one list of the session's calls to that server across the main and subagent transcripts, ordered by each record's own time, which 1.8.1's cleanup history now reads too, so a call made after the judged one (by another agent, or later in its message) is never earlier evidence. The call is looked for by its tool_use id in the acting agent's transcript only; not found there, or with no id (the PermissionRequest hook), no text is shown and the cleanup history is as in 1.8.3. Before, the judge flagged such a call as running a script "whose contents were not shown", and the held call's retry again, though the text was in the transcript. A script the session did not write there still goes to the judge unseen. Logged as `remote_scripts` (`shown`, `found`, `none`, `unavailable`).

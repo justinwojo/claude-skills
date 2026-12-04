@@ -173,6 +173,21 @@ def _repos_inside(path, deadline):
     return repos, True
 
 
+def _enclosing_clone_of(repo, deadline):
+    """(remote name, folder) when a remote of `repo` is a local folder that
+    contains `repo` (a build's disposable copy of its own checkout), else None."""
+    real = os.path.realpath(repo)
+    for name, remote in (_git_remotes(repo, deadline) or {}).items():
+        url = remote.get("fetch", "") if isinstance(remote, dict) else ""
+        url = url[len("file://"):] if url.startswith("file://") else url
+        if not os.path.isabs(url):
+            continue
+        folder = os.path.realpath(url)
+        if folder != real and real.startswith(folder.rstrip(os.sep) + os.sep):
+            return name, url
+    return None
+
+
 def _repo_loss(repo, deadline, bare=False):
     """What deleting the checkout (or `bare` repository) at `repo` would
     lose, as git sees it."""
@@ -304,6 +319,10 @@ def _delete_loss(path, label, deadline):
         for repo, bare in repos:
             out.append(f"- {one_line(os.path.relpath(repo, path)) if repo != path else shown}:")
             out.append(_repo_loss(repo, deadline, bare))
+            parent = _enclosing_clone_of(repo, deadline)
+            if parent:
+                out.append(f"  Its remote {one_line(parent[0])} is the checkout {one_line(parent[1])}, "
+                           "which this repository sits inside: it is a local clone of that checkout.")
         return "\n".join(out)
     top = (_git_probe(path if folder else os.path.dirname(path), ["rev-parse", "--show-toplevel"],
                       deadline) or "").strip()
